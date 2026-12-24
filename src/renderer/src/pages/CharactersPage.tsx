@@ -55,7 +55,7 @@ export function CharactersPage() {
       const job = await invoke('characters:fromText', ai.text, aiPromptId ?? -1);
       setAiJobId(job.id);
       return job;
-    }, 'Gemini đang viết nhân vật, xong sẽ tự thêm vào danh sách');
+    }, 'AI đang viết nhân vật, xong sẽ tự thêm vào danh sách');
 
   return (
     <div className="page">
@@ -107,7 +107,7 @@ export function CharactersPage() {
 
       <div className="panel">
       <details className="help">
-        <summary>Tạo nhân vật bằng AI (Gemini) từ một đoạn văn</summary>
+        <summary>Tạo nhân vật bằng AI từ một đoạn văn</summary>
         <div className="ai-box">
           <textarea
             value={ai.text}

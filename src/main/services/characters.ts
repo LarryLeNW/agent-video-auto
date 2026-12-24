@@ -51,7 +51,7 @@ export class CharacterService {
     });
   }
 
-  /** Asks the text AI (Gemini/Claude/OpenAI) to write characters from a story; they are added when done. */
+  /** Asks the text AI (Claude/OpenAI/OpenRouter) to write characters from a story; they are added when done. */
   fromText(text: string, promptId: number): Job {
     if (!text.trim()) throw new Error('Nhập đoạn văn mô tả nhân vật');
     const template = this.library.get(promptId);

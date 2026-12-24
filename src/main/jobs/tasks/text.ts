@@ -14,7 +14,7 @@ export interface TextTaskDeps {
   fetch?: typeof fetch;
 }
 
-/** One LLM call (Gemini/Claude/OpenAI); the reply is checked against the format and saved to input.outputPath. */
+/** One LLM call (Claude/OpenAI/OpenRouter); the reply is checked against the format and saved to input.outputPath. */
 export function createTextTask(deps: TextTaskDeps): TaskHandler<'text'> {
   const http = deps.fetch ?? fetch;
 

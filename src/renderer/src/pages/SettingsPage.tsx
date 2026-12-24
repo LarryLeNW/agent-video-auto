@@ -27,7 +27,7 @@ export function SettingsPage() {
   );
 
   return (
-    <div className="page">
+    <div className="page scroll">
       <section className="panel narrow">
         <h2>Cài đặt</h2>
         <Field label="Thư mục lưu kết quả">

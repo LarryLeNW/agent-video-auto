@@ -1,7 +1,7 @@
 import type { ProviderInfo, VideoSource } from '../../shared/types';
 import { AppError } from '../errors';
 
-/** Shared shape of a text (LLM) provider: Gemini, Claude, OpenAI. Image/video providers live under providers/. */
+/** Shared shape of a text (LLM) provider: Claude, OpenAI, OpenRouter. Image/video providers live under providers/. */
 export interface LlmContext {
   /** Account secret: an API key, or {"apiKey","baseUrl"}. */
   secret: string | null;
@@ -14,7 +14,7 @@ export interface LlmRequest {
   prompt: string;
   /** Ask for JSON output (script/scenes/characters formats). */
   json: boolean;
-  /** A YouTube URL the model watches before answering (clone). Only Gemini supports it. */
+  /** A YouTube URL the model watches before answering (legacy clone; no current provider supports it). */
   video?: VideoSource;
 }
 
@@ -30,6 +30,6 @@ export interface TextLlm {
 /** Rejects a clone (YouTube) request on a provider that cannot watch video. */
 export function requireVideoSupport(req: LlmRequest, info: ProviderInfo): void {
   if (req.video && !info.textVideo) {
-    throw new AppError('bad_request', `${info.label} không xem được video YouTube. Chọn Gemini để clone video (tab Cài đặt).`);
+    throw new AppError('bad_request', `${info.label} không xem được video YouTube (tính năng clone đã gỡ).`);
   }
 }

@@ -32,9 +32,9 @@ export interface GenerateInput {
  */
 export type TextFormat = 'text' | 'json' | 'scenes' | 'characters';
 export interface TextInput {
-  /** Which text provider runs it: gemini-text, claude-text or openai-text. */
+  /** Which text provider runs it: claude-text, openai-text or openrouter-text. */
   providerId: string;
-  /** Text model, e.g. gemini-flash-latest. */
+  /** Text model, e.g. claude-sonnet-5-5. */
   model: string;
   prompt: string;
   format: TextFormat;
@@ -276,7 +276,7 @@ export interface ProviderInfo {
   /** Model used when none is set in Settings (text providers). */
   defaultModel?: string;
   imageToVideo?: boolean;
-  /** Text provider that can watch a YouTube video (clone). Only Gemini can. */
+  /** Text provider that can watch a YouTube video (legacy clone flag; no current provider sets it). */
   textVideo?: boolean;
 }
 
@@ -294,9 +294,9 @@ export interface Settings {
   /** Empty = ffprobe next to ffmpeg. */
   ffprobePath: string;
   realesrganPath: string;
-  /** Text provider for script writing, cloning and character creation: gemini-text, claude-text or openai-text. */
+  /** Text provider for character creation: claude-text, openai-text or openrouter-text. */
   textProvider: string;
-  /** Model for the chosen text provider, e.g. gemini-flash-latest. Empty = the provider's default. */
+  /** Model for the chosen text provider, e.g. claude-sonnet-5-5. Empty = the provider's default. */
   textModel: string;
 }
 

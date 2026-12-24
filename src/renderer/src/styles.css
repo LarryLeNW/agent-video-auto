@@ -22,11 +22,22 @@ h2 { font-size: 15px; margin: 0; color: #4ea3ff; text-transform: uppercase; }
 h3 { font-size: 11px; margin: 14px 0 4px; color: #4ea3ff; text-transform: uppercase; letter-spacing: 0.04em; }
 
 .app { display: flex; flex-direction: column; height: 100vh; }
-main { flex: 1; min-height: 0; display: flex; }
+main { flex: 1; min-height: 0; display: flex; overflow: hidden; }
 
 .tabs { display: flex; gap: 4px; padding: 6px 10px; background: #000; }
-.tabs button { background: none; border: none; color: var(--dim); padding: 8px 12px; font-weight: 600; }
-.tabs button.active { color: #fff; box-shadow: inset 0 -2px 0 var(--blue); }
+.tabs button {
+  position: relative; background: none; border: none; color: var(--dim);
+  padding: 8px 12px; font-weight: 600; border-radius: 6px;
+  transition: color 0.18s ease, background-color 0.18s ease;
+}
+.tabs button:hover:not(.active) { color: var(--text); background: #ffffff0d; }
+.tabs button.active { color: #fff; }
+.tabs button::after {
+  content: ''; position: absolute; left: 10px; right: 10px; bottom: 2px; height: 2px;
+  border-radius: 2px; background: var(--blue);
+  transform: scaleX(0); transition: transform 0.2s ease;
+}
+.tabs button.active::after { transform: scaleX(1); }
 
 .page { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 10px; }
 .page.split { flex-direction: row; }
@@ -34,6 +45,9 @@ main { flex: 1; min-height: 0; display: flex; }
 .sidebar-layout { flex-direction: row; }
 .sidebar { width: 280px; flex: none; overflow-y: auto; }
 .column { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+/* Pages that stack several content panels scroll vertically instead of clipping the bottom. */
+.page.scroll { overflow-y: auto; }
+.page.scroll > .panel { flex-shrink: 0; }
 
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
 .panel > header { display: flex; align-items: center; gap: 10px; }
@@ -47,13 +61,24 @@ main { flex: 1; min-height: 0; display: flex; }
 .grow { flex: 1; }
 .button-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 
-button { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 7px 12px; font: inherit; cursor: pointer; }
-button:hover:not(:disabled) { filter: brightness(1.15); }
+button {
+  background: linear-gradient(180deg, #2b323d, #252b35);
+  color: var(--text); border: 1px solid var(--line); border-radius: 5px;
+  padding: 7px 12px; font: inherit; cursor: pointer;
+  transition: filter 0.15s ease, transform 0.08s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+button:hover:not(:disabled) { filter: brightness(1.12); border-color: #3d4757; }
+button:active:not(:disabled) { transform: translateY(1px); filter: brightness(0.96); }
+button:focus-visible { outline: 2px solid #4ea3ff; outline-offset: 1px; }
 button:disabled { opacity: 0.45; cursor: default; }
-button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
-button.success { background: var(--green); border-color: var(--green); color: #fff; }
-button.warn { background: var(--orange); border-color: var(--orange); color: #fff; }
-button.danger { background: var(--red); border-color: var(--red); color: #fff; }
+button.primary { background: linear-gradient(180deg, #3d8bea, #2f7de1); border-color: #2f7de1; color: #fff; }
+button.success { background: linear-gradient(180deg, #37ad63, #2e9d57); border-color: #2e9d57; color: #fff; }
+button.warn { background: linear-gradient(180deg, #e38f36, #d9822b); border-color: #d9822b; color: #fff; }
+button.danger { background: linear-gradient(180deg, #e24f47, #d9433b); border-color: #d9433b; color: #fff; }
+button.primary:hover:not(:disabled) { box-shadow: 0 3px 14px -4px var(--blue); }
+button.success:hover:not(:disabled) { box-shadow: 0 3px 14px -4px var(--green); }
+button.warn:hover:not(:disabled) { box-shadow: 0 3px 14px -4px var(--orange); }
+button.danger:hover:not(:disabled) { box-shadow: 0 3px 14px -4px var(--red); }
 button.small { padding: 3px 8px; font-size: 12px; }
 
 input, select, textarea { background: #11151a; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; font: inherit; }
@@ -142,3 +167,33 @@ textarea.idea, .ai-box textarea { font-family: inherit; font-size: 13px; }
 .table-wrap.compact { flex: none; max-height: 240px; }
 .grow-panel { flex: 1; }
 .panel > header input { width: 220px; }
+
+/* ---------- Responsive: stay usable when the window is made narrow ---------- */
+/* Tab bar wraps to another row instead of overflowing off-screen. */
+.tabs { flex-wrap: wrap; }
+/* Panel header rows (add-account / add-key toolbars, search rows) wrap instead of overflowing. */
+.panel > header { flex-wrap: wrap; }
+
+@media (max-width: 1000px) {
+  /* Two-column master/detail library pages stack vertically. */
+  .page.split { flex-direction: column; }
+}
+@media (max-width: 720px) {
+  /* Sidebar pages (Flow, Upscale) stack their sidebar on top. */
+  .sidebar-layout { flex-direction: column; }
+  .sidebar, .wide-sidebar { width: auto; }
+  /* Let fixed-width header inputs fill the row once wrapped. */
+  .panel > header input { width: 100%; }
+}
+
+/* ---------- Motion: fade the page content in when switching tabs ---------- */
+@keyframes page-in {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: none; }
+}
+main > .page { animation: page-in 0.22s ease; }
+
+/* Respect users who prefer less motion. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}

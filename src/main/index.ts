@@ -42,8 +42,8 @@ function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
-    minWidth: 1100,
-    minHeight: 700,
+    minWidth: 720,
+    minHeight: 600,
     show: false,
     backgroundColor: '#15181d',
     autoHideMenuBar: true,

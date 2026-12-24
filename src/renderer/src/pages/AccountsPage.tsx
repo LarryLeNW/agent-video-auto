@@ -15,7 +15,7 @@ export function AccountsPage() {
   const flow = accounts.filter((a) => a.providerId === FLOW_ACCOUNT_PROVIDER);
   const keys = accounts.filter((a) => a.providerId !== FLOW_ACCOUNT_PROVIDER);
   return (
-    <div className="page">
+    <div className="page scroll">
       <FlowAccounts accounts={flow} />
       <KeyAccounts accounts={keys} />
     </div>
