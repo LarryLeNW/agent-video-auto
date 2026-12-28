@@ -13,7 +13,7 @@ import { createTextTask } from '../src/main/jobs/tasks/text';
 import { checkTextFormat } from '../src/main/scripts/format';
 import { plainSecretBox } from '../src/main/secrets';
 import { createAppServices, type AppServices } from '../src/main/services/container';
-import { FlowService } from '../src/main/services/flow';
+import { FlowService, parseSceneIndex } from '../src/main/services/flow';
 
 let dir: string;
 const cleanup: (() => Promise<void>)[] = [];
@@ -45,6 +45,7 @@ const settings = (): Settings => ({
   realesrganPath: 'realesrgan-ncnn-vulkan',
   textProvider: 'claude-text',
   textModel: 'test-model',
+  browserPageMode: 'debug',
 });
 
 // ---------- text jobs with a fake model ----------
@@ -159,6 +160,56 @@ describe('sequential flow', () => {
     service.generateVideos(ids.slice(0, 1), videoOpts({ sequential: false, withVoices: true }));
     await waitFor(() => calls.length === 1);
     expect(calls[0].prompt).toBe('vid 1 @A\n\nVoices: @A: deep calm voice');
+  });
+
+  it('routes sequential video scenes by Action and keeps each route configuration', async () => {
+    const { service, calls, ids, flow } = flowSetup();
+    flow.update(ids[0], { action: 'Veo' });
+    flow.update(ids[1], { action: ' Seedance ' });
+    flow.update(ids[2], { action: 'Veo' });
+    service.generateVideos(ids, videoOpts({
+      sequential: true,
+      actionRoutes: {
+        veo: { providerId: 'veo-provider', model: 'veo-model', quality: '1080p' },
+        seedance: { providerId: 'seedance-provider', model: 'seedance-model', quality: '720p' },
+      },
+    }));
+    await waitFor(() => calls.length === 3);
+    expect(calls.map((call) => [call.providerId, call.model, call.quality])).toEqual([
+      ['veo-provider', 'veo-model', '1080p'],
+      ['seedance-provider', 'seedance-model', '720p'],
+      ['veo-provider', 'veo-model', '1080p'],
+    ]);
+  });
+
+  it('renames projects, saves action tags, and loads numbered images/videos from a folder', async () => {
+    const { service, flow, ids } = flowSetup();
+    flow.update(ids[0], { action: 'Veo' });
+    expect(service.renameProject('P', 'Renamed Project')).toEqual({ project: 'Renamed Project', count: 3 });
+    expect(flow.projects()).toEqual(['Renamed Project']);
+    expect(flow.list('Renamed Project')[0].action).toBe('Veo');
+
+    const imgDir = join(dir, 'media', 'images');
+    const vidDir = join(dir, 'media', 'videos');
+    const upDir = join(dir, 'media', 'Upscale');
+    await mkdir(imgDir, { recursive: true });
+    await mkdir(vidDir, { recursive: true });
+    await mkdir(upDir, { recursive: true });
+    await writeFile(join(imgDir, '001_12.png'), 'img1');
+    await writeFile(join(vidDir, 'scene_002.mp4'), 'vid2');
+    await writeFile(join(upDir, '003_1080p.mp4'), 'skip-upscale');
+
+    expect(parseSceneIndex('001_12.png')).toBe(1);
+    expect(parseSceneIndex('scene_002.mp4')).toBe(2);
+    expect(parseSceneIndex('step-03.webp')).toBe(3);
+    expect(parseSceneIndex('no-number.mp4')).toBeNull();
+
+    const loaded = await service.loadMediaFromDir('Renamed Project', join(dir, 'media'));
+    expect(loaded).toEqual({ matchedImages: 1, matchedVideos: 1 });
+    const rows = flow.list('Renamed Project');
+    expect(rows[0].imagePath).toBe(join(imgDir, '001_12.png'));
+    expect(rows[1].videoPath).toBe(join(vidDir, 'scene_002.mp4'));
+    expect(rows[2].videoPath).toBeNull();
   });
 });
 

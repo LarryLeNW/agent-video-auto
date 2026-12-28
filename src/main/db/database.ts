@@ -120,6 +120,10 @@ export const MIGRATIONS: string[] = [
     value TEXT NOT NULL
   );
   `,
+  // v3: action tag per Flow row (e.g. "Veo", "Seedance") for script-to-video routing/filtering.
+  `
+  ALTER TABLE flow_items ADD COLUMN action TEXT NOT NULL DEFAULT '';
+  `,
 ];
 
 export function openDatabase(file: string): Db {

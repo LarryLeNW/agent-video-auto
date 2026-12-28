@@ -16,7 +16,10 @@ export type SubmitResult =
 
 export type PollResult = { type: 'done'; assets: RemoteAsset[] } | { type: 'pending'; progress?: number };
 
-export type GenerateRequest = Omit<GenerateInput, 'providerId' | 'outputDir' | 'fileStem'>;
+export type GenerateRequest = Omit<GenerateInput, 'providerId' | 'outputDir' | 'fileStem' | 'startFrameFromVideo'> & {
+  /** On a retried Flow job, first look for the matching video already rendered in its project. */
+  recoverExisting?: boolean;
+};
 
 export interface ProviderContext {
   /** Decrypted account secret; null when the provider needs no account. */
@@ -27,6 +30,8 @@ export interface ProviderContext {
   fetch: typeof fetch;
   /** Shows what the provider is doing in the job's status line. */
   report(message: string): void;
+  /** Progress from 0 to 1, with an optional status line. */
+  progress(value: number, message?: string): void;
 }
 
 /**

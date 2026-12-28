@@ -1,12 +1,11 @@
-import { useMemo, useState } from 'react';
-import type { AspectRatio, CharacterInput } from '../../../shared/types';
-import { invoke, useAction, useData, useJobs, usePersistentState } from '../api';
-import { EditableText, JobBadge, ModelInput, ProviderSelect, Thumb, fmtTime, pickProvider, useSelection } from '../components';
+import { useEffect, useMemo, useState } from 'react';
+import type { AspectRatio, Character, CharacterInput } from '../../../shared/types';
+import { invoke, mediaUrl, useAction, useData, useJobs, usePersistentState } from '../api';
+import { JobBadge, ModelInput, ProviderSelect, Thumb, fmtTime, pickProvider, useSelection } from '../components';
 
 export function CharactersPage() {
   const { data: characters = [] } = useData(() => invoke('characters:list'), [], ['characters']);
   const { data: providers = [] } = useData(() => invoke('providers:list'), []);
-  const { data: prompts = [] } = useData(() => invoke('library:list', 'prompt'), [], ['library']);
   const jobs = useJobs();
   const act = useAction();
 
@@ -25,11 +24,30 @@ export function CharactersPage() {
   const providerId = pickProvider(providers, 'image', opts.providerId);
   const provider = providers.find((p) => p.id === providerId);
   const [form, setForm] = useState({ handle: '', description: '', voice: '' });
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editDraft, setEditDraft] = useState<CharacterInput | null>(null);
+  const [previewId, setPreviewId] = useState<number | null>(null);
+  const previewCharacter = previewId === null ? null : characters.find((character) => character.id === previewId) ?? null;
 
-  const characterPrompts = prompts.filter((p) => p.category === 'character');
-  const [ai, setAi] = usePersistentState('characters.ai', { text: '', promptId: null as number | null });
-  const aiPromptId = ai.promptId !== null && prompts.some((p) => p.id === ai.promptId) ? ai.promptId : (characterPrompts[0]?.id ?? null);
-  const [aiJobId, setAiJobId] = useState<number | null>(null);
+  useEffect(() => {
+    if (previewId === null || shown.length === 0) return;
+    const currentIndex = shown.findIndex((character) => character.id === previewId);
+    if (currentIndex < 0) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setPreviewId(null);
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        setPreviewId(shown[(currentIndex - 1 + shown.length) % shown.length].id);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        setPreviewId(shown[(currentIndex + 1) % shown.length].id);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [previewId, shown]);
 
   const add = () =>
     act(async () => {
@@ -37,7 +55,22 @@ export function CharactersPage() {
       setForm({ handle: '', description: '', voice: '' });
     });
 
-  const update = (id: number, patch: Partial<CharacterInput>) => act(() => invoke('characters:update', id, patch));
+  const beginEdit = (character: Character) => {
+    setEditingId(character.id);
+    setEditDraft({ handle: character.handle, description: character.description, prompt: character.prompt, voice: character.voice });
+  };
+  const updateDraft = (patch: Partial<CharacterInput>) => setEditDraft((current) => current ? { ...current, ...patch } : current);
+  const cancelEdit = () => {
+    setEditingId(null);
+    setEditDraft(null);
+  };
+  const saveEdit = () => {
+    if (editingId === null || !editDraft?.handle.trim()) return;
+    void act(async () => {
+      await invoke('characters:update', editingId, { ...editDraft, handle: editDraft.handle.trim(), voice: editDraft.voice?.trim() || null });
+      cancelEdit();
+    }, 'Đã cập nhật nhân vật');
+  };
 
   const generate = () =>
     act(
@@ -50,12 +83,17 @@ export function CharactersPage() {
       (jobs) => `Đã xếp ${jobs.length} job tạo ảnh`,
     );
 
-  const fromText = () =>
-    act(async () => {
-      const job = await invoke('characters:fromText', ai.text, aiPromptId ?? -1);
-      setAiJobId(job.id);
-      return job;
-    }, 'AI đang viết nhân vật, xong sẽ tự thêm vào danh sách');
+  const regenerate = (id: number) =>
+    act(
+      () => invoke('characters:generate', [id], { providerId, aspectRatio: opts.aspectRatio, model: opts.model || undefined }),
+      () => 'Đã xếp job tạo lại ảnh nhân vật',
+    );
+
+  const importImage = (id: number) =>
+    act(
+      () => invoke('characters:importImage', id),
+      (character) => character ? `Đã đổi ảnh ${character.handle}` : 'Chưa chọn ảnh',
+    );
 
   return (
     <div className="page">
@@ -105,35 +143,8 @@ export function CharactersPage() {
         </button>
       </div>
 
-      <div className="panel">
-      <details className="help">
-        <summary>Tạo nhân vật bằng AI từ một đoạn văn</summary>
-        <div className="ai-box">
-          <textarea
-            value={ai.text}
-            placeholder="Dán câu chuyện hoặc mô tả, ví dụ: Ba học sinh lớp 7: Oren hay pha trò, Pinki nhút nhát, Jevin bình tĩnh..."
-            onChange={(e) => setAi({ ...ai, text: e.target.value })}
-          />
-          <div className="row">
-            <select value={aiPromptId ?? ''} onChange={(e) => setAi({ ...ai, promptId: Number(e.target.value) })}>
-              {aiPromptId === null && <option value="">(chưa có mẫu "Tạo nhân vật" trong Thư viện prompt)</option>}
-              {[...characterPrompts, ...prompts.filter((p) => !p.category)].map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-            <button className="success" disabled={!ai.text.trim()} onClick={fromText}>
-              Tạo nhân vật
-            </button>
-            {aiJobId !== null && <JobBadge job={jobs.get(aiJobId)} />}
-          </div>
-        </div>
-      </details>
-      </div>
-
       <div className="table-wrap">
-        <table>
+        <table className="characters-table">
           <thead>
             <tr>
               <th className="check">
@@ -143,46 +154,73 @@ export function CharactersPage() {
               <th>Ảnh</th>
               <th>Mô tả</th>
               <th>Giọng</th>
-              <th>Prompt ảnh riêng</th>
               <th>Trạng thái</th>
               <th>Tạo lúc</th>
+              <th>Thao tác</th>
             </tr>
           </thead>
           <tbody>
-            {shown.map((c) => (
-              <tr key={c.id} className={sel.has(c.id) ? 'selected' : ''} onClick={() => sel.toggle(c.id)}>
-                <td className="check">
-                  <input type="checkbox" checked={sel.has(c.id)} readOnly />
-                </td>
-                <td className="mono">{c.handle}</td>
-                <td>
-                  <Thumb path={c.imagePath} />
-                </td>
-                <td>
-                  <EditableText value={c.description} onCommit={(description) => void update(c.id, { description })} />
-                </td>
-                <td>
-                  <EditableText value={c.voice ?? ''} onCommit={(voice) => void update(c.id, { voice: voice.trim() || null })} />
-                </td>
-                <td>
-                  <EditableText
-                    value={c.prompt}
-                    placeholder="(tự tạo từ mô tả)"
-                    onCommit={(prompt) => void update(c.id, { prompt })}
-                  />
-                </td>
-                <td>
-                  <JobBadge job={c.jobId === null ? undefined : jobs.get(c.jobId)} />
-                </td>
-                <td className="dim">{fmtTime(c.createdAt)}</td>
-              </tr>
-            ))}
+            {shown.map((c) => {
+              const editing = editingId === c.id && editDraft !== null;
+              return (
+                <tr key={c.id} className={sel.has(c.id) ? 'selected' : ''} onClick={() => sel.toggle(c.id)}>
+                  <td className="check">
+                    <input type="checkbox" checked={sel.has(c.id)} readOnly />
+                  </td>
+                  <td className="mono">
+                    {editing ? <input className="row-editor" value={editDraft.handle} onClick={(e) => e.stopPropagation()} onChange={(e) => updateDraft({ handle: e.target.value })} /> : c.handle}
+                  </td>
+                  <td>
+                    <button className="thumb-open" title="Bấm để xem ảnh lớn" onClick={(e) => { e.stopPropagation(); setPreviewId(c.id); }}>
+                      <Thumb path={c.imagePath} />
+                    </button>
+                  </td>
+                  <td>
+                    {editing ? <textarea className="row-editor area" value={editDraft.description ?? ''} onClick={(e) => e.stopPropagation()} onChange={(e) => updateDraft({ description: e.target.value })} /> : c.description}
+                  </td>
+                  <td>
+                    {editing ? <input className="row-editor" value={editDraft.voice ?? ''} onClick={(e) => e.stopPropagation()} onChange={(e) => updateDraft({ voice: e.target.value })} /> : (c.voice || <span className="dim">—</span>)}
+                  </td>
+                  <td><JobBadge job={c.jobId === null ? undefined : jobs.get(c.jobId)} /></td>
+                  <td className="dim">{fmtTime(c.createdAt)}</td>
+                  <td className="actions">
+                    {editing ? <>
+                      <button className="success small" disabled={!editDraft.handle.trim()} onClick={(e) => { e.stopPropagation(); saveEdit(); }}>Lưu</button>{' '}
+                      <button className="small" onClick={(e) => { e.stopPropagation(); cancelEdit(); }}>Huỷ</button>
+                    </> : <>
+                      <button className="small" onClick={(e) => { e.stopPropagation(); beginEdit(c); }}>Sửa</button>{' '}
+                      <button className="danger small" onClick={(e) => { e.stopPropagation(); void act(() => invoke('characters:remove', [c.id]), `Đã xoá ${c.handle}`); }}>Xoá</button>
+                    </>}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
         {characters.length === 0 && (
-          <p className="empty-note">Chưa có nhân vật. Thêm @HANDLE và mô tả ở trên, hoặc để AI tạo từ một đoạn văn.</p>
+          <p className="empty-note">Chưa có nhân vật. Thêm @HANDLE và mô tả ở trên.</p>
         )}
       </div>
+      {previewCharacter && (
+        <div className="image-viewer-backdrop" onClick={() => setPreviewId(null)}>
+          <section className="image-viewer" role="dialog" aria-modal="true" aria-label={`Ảnh nhân vật ${previewCharacter.handle}`} onClick={(e) => e.stopPropagation()}>
+            <header className="image-viewer-head">
+              <h2>{previewCharacter.handle}</h2>
+              <button className="small" aria-label="Đóng" onClick={() => setPreviewId(null)}>Đóng</button>
+            </header>
+            <div className="image-viewer-stage">
+              {previewCharacter.imagePath ? <img src={mediaUrl(previewCharacter.imagePath)} alt={`Ảnh ${previewCharacter.handle}`} /> :
+                <span className="dim">Nhân vật chưa có ảnh</span>}
+            </div>
+            <footer className="image-viewer-actions">
+              <JobBadge job={previewCharacter.jobId === null ? undefined : jobs.get(previewCharacter.jobId)} />
+              <span className="grow" />
+              <button className="small" onClick={() => void importImage(previewCharacter.id)}>Đổi ảnh từ máy</button>
+              <button className="success small" onClick={() => void regenerate(previewCharacter.id)}>Tạo lại bằng AI</button>
+            </footer>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

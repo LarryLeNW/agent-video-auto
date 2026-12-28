@@ -18,6 +18,7 @@ describe('parseScript', () => {
       imagePrompt: '@julian1 at the church door',
       videoPrompt: 'He rings the bell',
       durationSec: 6,
+      action: '',
       characters: ['@JULIAN1'],
     });
     expect(parsed.scenes[1].videoPrompt).toBe('{"action":"walks","camera":"dolly in"}');
@@ -29,6 +30,35 @@ describe('parseScript', () => {
     const parsed = parseScript('["@BRUNO1 runs", "Sunset"]');
     expect(parsed.title).toBeNull();
     expect(parsed.scenes.map((s) => s.characters)).toEqual([['@BRUNO1'], []]);
+  });
+
+  it('reads Veo3/Seedance Steps format with Action and SceneDurationSeconds', () => {
+    const script = {
+      title: 'Millonario caravana 1-450',
+      PartID: 'TBN21',
+      Steps: [
+        { Step: 1, SceneDurationSeconds: 10, Action: 'Seedance', VideoPrompt: 'Scene 1 @CAROLINA1 and @BEBEISABELA1' },
+        { Step: 2, SceneDurationSeconds: 6, Action: 'Veo', VideoPrompt: 'Scene 2 @LEO1 walks in' },
+      ],
+    };
+    const parsed = parseScript(JSON.stringify(script));
+    expect(parsed.title).toBe('Millonario caravana 1-450');
+    expect(parsed.scenes).toEqual([
+      {
+        imagePrompt: 'Scene 1 @CAROLINA1 and @BEBEISABELA1',
+        videoPrompt: 'Scene 1 @CAROLINA1 and @BEBEISABELA1',
+        durationSec: 10,
+        action: 'Seedance',
+        characters: ['@CAROLINA1', '@BEBEISABELA1'],
+      },
+      {
+        imagePrompt: 'Scene 2 @LEO1 walks in',
+        videoPrompt: 'Scene 2 @LEO1 walks in',
+        durationSec: 6,
+        action: 'Veo',
+        characters: ['@LEO1'],
+      },
+    ]);
   });
 
   it('explains what is wrong', () => {

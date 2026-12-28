@@ -49,7 +49,7 @@ export const isActive = (job?: Job) => !!job && ['queued', 'running', 'polling',
 
 export function JobBadge({ job }: { job?: Job }) {
   if (!job) return <span className="badge new">Mới</span>;
-  const pct = job.status === 'polling' || job.status === 'running' ? ` ${Math.round(job.progress * 100)}%` : '';
+  const pct = ['polling', 'running', 'downloading'].includes(job.status) ? ` ${Math.round(job.progress * 100)}%` : '';
   const title = job.error ?? job.message ?? undefined;
   return (
     <span className={`badge ${job.status}`} title={title}>
@@ -61,8 +61,11 @@ export function JobBadge({ job }: { job?: Job }) {
 
 export function Progress({ value }: { value: number }) {
   return (
-    <div className="progress">
-      <div style={{ width: `${Math.round(value * 100)}%` }} />
+    <div className="progress-row">
+      <div className="progress">
+        <div style={{ width: `${Math.round(value * 100)}%` }} />
+      </div>
+      <span className="dim small">{Math.round(value * 100)}%</span>
     </div>
   );
 }

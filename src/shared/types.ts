@@ -18,8 +18,10 @@ export interface GenerateInput {
   durationSec?: number;
   quality?: string;
   model?: string;
-  /** Local image paths: character sheets, or the start frame for image-to-video. */
+  /** Local image paths used as visual ingredients/references. */
   referenceImages?: string[];
+  /** Local image used as the first frame for image-to-video or a sequential continuation. */
+  startFrameImage?: string;
   /** Continue from an earlier clip: its last frame becomes the start frame (sequential video). */
   startFrameFromVideo?: string;
   outputDir: string;
@@ -161,6 +163,8 @@ export interface FlowItem {
   imagePrompt: string;
   videoPrompt: string;
   durationSec: number;
+  /** Target generator tag from script (e.g. "Veo", "Seedance", or ""). */
+  action: string;
   /** Character handles used in this scene, e.g. ["@JULIAN1"]. */
   characters: string[];
   imagePath: string | null;
@@ -171,7 +175,12 @@ export interface FlowItem {
   upscaleJobId: number | null;
   createdAt: number;
 }
-export type FlowItemPatch = Partial<Pick<FlowItem, 'imagePrompt' | 'videoPrompt' | 'durationSec' | 'characters'>>;
+export type FlowItemPatch = Partial<Pick<FlowItem, 'imagePrompt' | 'videoPrompt' | 'durationSec' | 'action' | 'characters'>>;
+
+export interface FlowMediaLoadResult {
+  matchedImages: number;
+  matchedVideos: number;
+}
 
 export interface GenerateOptions {
   providerId: string;
@@ -184,12 +193,20 @@ export interface ImageOptions extends GenerateOptions {
   sequential: boolean;
 }
 export interface VideoOptions extends GenerateOptions {
+  /** Per-Action generator settings. Keys are trimmed, lower-case Action labels. */
+  actionRoutes?: Record<string, ActionVideoRoute>;
   imageToVideo: boolean;
   upscale: UpscaleOptions | null;
   /** One row at a time, each starting from the last frame of the previous row's video. */
   sequential: boolean;
   /** Add the characters' voice descriptions to the video prompt. */
   withVoices: boolean;
+}
+
+export interface ActionVideoRoute {
+  providerId: string;
+  model?: string;
+  quality?: string;
 }
 
 // ---------- Prompt templates ----------
@@ -240,6 +257,10 @@ export interface AccountInput {
 
 /** Accounts of this provider are Google Flow browser profiles: no key, the user signs in inside the app. */
 export const FLOW_ACCOUNT_PROVIDER = 'flow';
+/** Browser profiles used to sign in to ChatGPT for image generation. */
+export const CHATGPT_ACCOUNT_PROVIDER = 'chatgpt';
+/** Browser profiles used to sign in to Gemini for image generation. */
+export const GEMINI_ACCOUNT_PROVIDER = 'gemini';
 
 export interface FlowLoginStatus {
   loggedIn: boolean;
@@ -249,6 +270,35 @@ export interface FlowLoginStatus {
   /** Why the check failed (offline, Flow changed...); null if it worked. */
   error: string | null;
   windowOpen: boolean;
+}
+
+/** ChatGPT browser profile status, using the same shape as Flow's sign-in view. */
+export interface ChatGPTLoginStatus {
+  loggedIn: boolean;
+  name: string | null;
+  email: string | null;
+  error: string | null;
+  windowOpen: boolean;
+}
+
+export interface ChatGPTImportResult {
+  status: ChatGPTLoginStatus;
+  imported: number;
+  signedIn: boolean;
+}
+
+export interface GeminiLoginStatus {
+  loggedIn: boolean;
+  name: string | null;
+  email: string | null;
+  error: string | null;
+  windowOpen: boolean;
+}
+
+export interface GeminiImportResult {
+  status: GeminiLoginStatus;
+  imported: number;
+  signedIn: boolean;
 }
 
 export interface FlowImportResult {
@@ -282,6 +332,8 @@ export interface ProviderInfo {
 
 // ---------- Settings ----------
 
+export type BrowserPageMode = 'debug' | 'production';
+
 export interface Settings {
   outputDir: string;
   /** Jobs running at the same time, all kinds. */
@@ -298,6 +350,8 @@ export interface Settings {
   textProvider: string;
   /** Model for the chosen text provider, e.g. claude-sonnet-5-5. Empty = the provider's default. */
   textModel: string;
+  /** Whether browser pages used by Flow, ChatGPT and Gemini are shown or kept in the background. */
+  browserPageMode: BrowserPageMode;
 }
 
 // ---------- Upscale ----------

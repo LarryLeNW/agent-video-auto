@@ -23,7 +23,7 @@ export class FlowAutomation implements FlowRunner {
   generate(
     account: FlowAccountHandle,
     req: GenerateRequest,
-    ctx: { signal: AbortSignal; report(message: string): void },
+    ctx: { signal: AbortSignal; report(message: string): void; progress(value: number, message?: string): void },
   ): Promise<RemoteAsset[]> {
     return this.exclusive(account.id, ctx, async () => {
       const { tab, session } = await this.deps.windows.tab(account);
@@ -31,18 +31,21 @@ export class FlowAutomation implements FlowRunner {
       const media = await runFlowJob(tab, req, {
         signal: ctx.signal,
         report: ctx.report,
+        progress: ctx.progress,
         projectUrl: this.deps.store.get(projectKey) ?? null,
         saveProjectUrl: (url) => this.deps.store.set(projectKey, url),
         prepare: this.deps.prepare,
       });
       ctx.report(`Tải ${media.length} file từ Flow`);
       const assets: RemoteAsset[] = [];
-      for (const m of media) assets.push(await download(session, m, ctx.signal));
+      for (let i = 0; i < media.length; i++) {
+        assets.push(await download(session, media[i], ctx.signal));
+      }
       return assets;
     });
   }
 
-  private async exclusive<T>(id: number, ctx: { signal: AbortSignal; report(m: string): void }, run: () => Promise<T>): Promise<T> {
+  private async exclusive<T>(id: number, ctx: { signal: AbortSignal; report(m: string): void; progress(value: number, message?: string): void }, run: () => Promise<T>): Promise<T> {
     const before = this.queues.get(id);
     let release!: () => void;
     const mine = new Promise<void>((resolve) => (release = resolve));

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { flowPartition, isGoogleUrl, newFlowSecret, parseAccountLabel } from '../src/main/flow/session';
+import { flowPartition, isAllowedFlowNavigation, isGoogleUrl, newFlowSecret, parseAccountLabel } from '../src/main/flow/session';
 
 describe('flow session helpers', () => {
   it('gives every account its own partition', () => {
@@ -32,5 +32,8 @@ describe('flow session helpers', () => {
     expect(isGoogleUrl('http://accounts.google.com/')).toBe(false);
     expect(isGoogleUrl('https://google.com.evil.example/')).toBe(false);
     expect(isGoogleUrl('https://notgoogle.com/')).toBe(false);
+    expect(isAllowedFlowNavigation('about:blank')).toBe(true);
+    expect(isAllowedFlowNavigation('https://flow.google.com/')).toBe(true);
+    expect(isAllowedFlowNavigation('https://example.com/')).toBe(false);
   });
 });

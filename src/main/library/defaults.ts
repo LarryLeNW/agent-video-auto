@@ -159,11 +159,119 @@ export const DEFAULT_MOODS: LibraryInput[] = [
   mood('Vui vẻ', 'Vui nhộn', 'playful comedy, bright colours, bouncy timing, exaggerated expressions'),
 ];
 
-const SEED_KEY = 'seed.library.v1';
+export const DEFAULT_SCRIPTS: LibraryInput[] = [
+  {
+    kind: 'script',
+    category: '',
+    name: 'Demo · Hai chị em & chú sóc (Steps)',
+    content: JSON.stringify(
+      {
+        Title: 'Demo · Hai chị em & chú sóc',
+        VideoDescription: 'Kịch bản mẫu định dạng Steps có Action (Veo / Seedance) để test lọc và tạo video.',
+        PartID: 'DEMO1',
+        Steps: [
+          {
+            Step: 1,
+            SceneDurationSeconds: 6,
+            Action: 'Veo',
+            ImagePrompt:
+              'Cinematic photorealism, warm morning sunlight in a bright courtyard garden. @ISA5 kneels gently on the stone path offering an acorn to @TURRON1, soft depth of field, 35mm lens.',
+            VideoPrompt:
+              'Scene 1 - 6s. @ISA5 kneels gently in a sunlit garden offering an acorn to @TURRON1. The little cream-white squirrel sniffs curiously and hops closer onto her palm. Gentle breeze in the trees, soft birdsong, slow push-in camera.',
+          },
+          {
+            Step: 2,
+            SceneDurationSeconds: 6,
+            Action: 'Veo',
+            ImagePrompt:
+              'Cinematic photorealism, sunlit courtyard garden. @GRA5 stands behind @ISA5 with hands on her hips looking playfully jealous as @TURRON1 perches near @ISA5.',
+            VideoPrompt:
+              'Scene 2 - 6s. @GRA5 steps into frame behind @ISA5 with a big grin, waving cheerfully to get @TURRON1 attention. The squirrel flicks its fluffy tail and looks between the two sisters. Natural daylight, subtle handheld motion.',
+          },
+          {
+            Step: 3,
+            SceneDurationSeconds: 8,
+            Action: 'Seedance',
+            ImagePrompt:
+              'Cinematic photorealism, wide shot of @ISA5 and @GRA5 sitting side by side on a marble bench while @TURRON1 climbs onto @GRA5 shoulder.',
+            VideoPrompt:
+              'Scene 3 - 8s. @TURRON1 scurries across the bench and playfully hops onto @GRA5 shoulder. Both @ISA5 and @GRA5 burst into warm laughter. Golden morning rim light, smooth dolly shot.',
+          },
+          {
+            Step: 4,
+            SceneDurationSeconds: 6,
+            Action: 'Veo',
+            ImagePrompt:
+              'Cinematic photorealism, close-up portrait of @ISA5 and @GRA5 smiling warmly together with @TURRON1 perched between them holding a tiny acorn, golden bokeh background.',
+            VideoPrompt:
+              'Scene 4 - 6s. Close-up of @ISA5 and @GRA5 smiling softly toward each other while @TURRON1 nibbles an acorn happily. Camera slowly pulls back into a serene sunlit ending. Soft acoustic ambience.',
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    kind: 'script',
+    category: '',
+    name: 'Demo · Khu rừng phép thuật (Scenes)',
+    content: JSON.stringify(
+      {
+        Title: 'Demo · Khu rừng phép thuật',
+        VideoDescription: 'Kịch bản mẫu định dạng Scenes tách riêng ImagePrompt và VideoPrompt để test Image-to-Video và chạy nối tiếp.',
+        Scenes: [
+          {
+            ImagePrompt:
+              'Stylized 3D animation, magical misty forest at dawn with glowing floating particles. @CONGCHUA stands on a mossy bridge looking ahead in wonder, soft global illumination.',
+            VideoPrompt:
+              '@CONGCHUA slowly walks across the mossy bridge while glowing fireflies drift around her. Soft wind, gentle chime ambience, smooth tracking shot from behind.',
+            Duration: 6,
+            Action: 'Veo',
+          },
+          {
+            ImagePrompt:
+              'Stylized 3D animation, close-up of @SOC sitting on a mossy branch pointing excitedly toward a distant golden archway hidden among glowing trees.',
+            VideoPrompt:
+              '@SOC hops eagerly on the mossy branch and points ahead with sparkling eyes, waving @CONGCHUA to follow. Playful rustling leaves, lively camera tilt.',
+            Duration: 5,
+            Action: 'Veo',
+          },
+          {
+            ImagePrompt:
+              'Stylized 3D animation, golden sunlit clearing with an ancient stone archway. @HANDSOME stands calmly beside the archway turning to greet @CONGCHUA and @SOC.',
+            VideoPrompt:
+              '@HANDSOME smiles warmly and steps forward to greet @CONGCHUA as @SOC scurries down to the grass between them. Warm volumetric sunbeams, cinematic slow push-in.',
+            Duration: 8,
+            Action: 'Veo',
+          },
+          {
+            ImagePrompt:
+              'Stylized 3D animation, wide epic shot of @CONGCHUA, @HANDSOME, and @SOC walking together through the glowing stone archway toward a sunlit valley.',
+            VideoPrompt:
+              '@CONGCHUA, @HANDSOME, and @SOC walk happily through the golden archway into the sunlit valley ahead. Camera gently rises to reveal the wide magical landscape.',
+            Duration: 6,
+            Action: 'Veo',
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  },
+];
 
-/** Adds the default prompts, styles and moods once per database. */
+const SEED_KEY = 'seed.library.v1';
+const SEED_SCRIPTS_KEY = 'seed.scripts.v1';
+
+/** Adds the default prompts, styles, moods, and sample scripts once per database. */
 export function seedDefaults(library: LibraryRepo, meta: MetaRepo): void {
-  if (meta.get(SEED_KEY)) return;
-  library.saveMany([...DEFAULT_PROMPTS, ...DEFAULT_STYLES, ...DEFAULT_MOODS]);
-  meta.set(SEED_KEY, String(Date.now()));
+  if (!meta.get(SEED_KEY)) {
+    library.saveMany([...DEFAULT_PROMPTS, ...DEFAULT_STYLES, ...DEFAULT_MOODS]);
+    meta.set(SEED_KEY, String(Date.now()));
+  }
+  if (!meta.get(SEED_SCRIPTS_KEY)) {
+    if (library.list('script').length === 0) library.saveMany(DEFAULT_SCRIPTS);
+    meta.set(SEED_SCRIPTS_KEY, String(Date.now()));
+  }
 }

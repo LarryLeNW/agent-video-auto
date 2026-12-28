@@ -3,11 +3,16 @@
 import type {
   Account,
   AccountInput,
+  ChatGPTLoginStatus,
+  ChatGPTImportResult,
+  GeminiImportResult,
+  GeminiLoginStatus,
   Character,
   CharacterInput,
   FlowImportResult,
   FlowItem,
   FlowItemPatch,
+  FlowMediaLoadResult,
   GenerateOptions,
   ImageOptions,
   Job,
@@ -32,6 +37,7 @@ export interface ApiHandlers {
   'characters:list'(): Character[];
   'characters:create'(input: CharacterInput): Character;
   'characters:update'(id: number, patch: Partial<CharacterInput>): Character;
+  'characters:importImage'(id: number): Character | null;
   'characters:remove'(ids: number[]): void;
   'characters:generate'(ids: number[], opts: GenerateOptions): Job[];
   /** Asks the text AI (Claude/OpenAI) to write characters from free text; added when the job finishes. */
@@ -48,6 +54,9 @@ export interface ApiHandlers {
   'flow:projects'(): string[];
   'flow:list'(project: string): FlowItem[];
   'flow:importScript'(scriptId: number, project?: string): { project: string; count: number };
+  'flow:renameProject'(oldName: string, newName: string): { project: string; count: number };
+  /** Picks a folder and attaches numbered images/videos to matching rows by STT. Null if cancelled. */
+  'flow:loadMediaFromDir'(project: string, dir?: string): FlowMediaLoadResult | null;
   'flow:update'(id: number, patch: FlowItemPatch): FlowItem;
   'flow:remove'(ids: number[]): void;
   'flow:generateImages'(ids: number[], opts: ImageOptions): Job[];
@@ -66,6 +75,20 @@ export interface ApiHandlers {
   'flowAuth:importCookies'(id: number): FlowImportResult | null;
   /** Closes the window and deletes the profile's cookies. */
   'flowAuth:signOut'(id: number): void;
+
+  /** ChatGPT image-generation profiles: the user signs in inside the app's ChatGPT window. */
+  'chatgptAuth:add'(label: string): Account;
+  'chatgptAuth:open'(id: number): void;
+  'chatgptAuth:status'(id: number): ChatGPTLoginStatus;
+  'chatgptAuth:importCookies'(id: number): ChatGPTImportResult | null;
+  'chatgptAuth:signOut'(id: number): void;
+
+  /** Gemini image-generation profiles: signed-in Google browser profiles. */
+  'geminiAuth:add'(label: string): Account;
+  'geminiAuth:open'(id: number): void;
+  'geminiAuth:status'(id: number): GeminiLoginStatus;
+  'geminiAuth:importCookies'(id: number): GeminiImportResult | null;
+  'geminiAuth:signOut'(id: number): void;
 
   'jobs:list'(): Job[];
   'jobs:cancel'(ids: number[]): void;
@@ -88,6 +111,7 @@ const channelMap = {
   'characters:list': true,
   'characters:create': true,
   'characters:update': true,
+  'characters:importImage': true,
   'characters:remove': true,
   'characters:generate': true,
   'characters:fromText': true,
@@ -99,6 +123,8 @@ const channelMap = {
   'flow:projects': true,
   'flow:list': true,
   'flow:importScript': true,
+  'flow:renameProject': true,
+  'flow:loadMediaFromDir': true,
   'flow:update': true,
   'flow:remove': true,
   'flow:generateImages': true,
@@ -112,6 +138,16 @@ const channelMap = {
   'flowAuth:status': true,
   'flowAuth:importCookies': true,
   'flowAuth:signOut': true,
+  'chatgptAuth:add': true,
+  'chatgptAuth:open': true,
+  'chatgptAuth:status': true,
+  'chatgptAuth:importCookies': true,
+  'chatgptAuth:signOut': true,
+  'geminiAuth:add': true,
+  'geminiAuth:open': true,
+  'geminiAuth:status': true,
+  'geminiAuth:importCookies': true,
+  'geminiAuth:signOut': true,
   'jobs:list': true,
   'jobs:cancel': true,
   'jobs:retry': true,

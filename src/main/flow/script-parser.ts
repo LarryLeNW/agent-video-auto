@@ -15,6 +15,7 @@ const TITLE_KEYS = ['title', 'name'];
 const IMAGE_KEYS = ['imageprompt', 'promptimage', 'promptanh', 'image'];
 const VIDEO_KEYS = ['videoprompt', 'promptvideo', 'prompt', 'video'];
 const DURATION_KEYS = ['duration', 'durationsec', 'durationseconds', 'scenedurationseconds', 'sceneduration', 'seconds'];
+const ACTION_KEYS = ['action', 'engine', 'tool', 'provider'];
 const CHARACTER_KEYS = ['characters', 'character', 'nhanvat'];
 
 function asHandles(value: unknown): string[] {
@@ -53,7 +54,7 @@ export function parseScript(content: string, defaultDurationSec = 8): ParsedScri
 
 function toScene(raw: unknown, index: number, defaultDurationSec: number): NewFlowItem {
   if (typeof raw === 'string') {
-    return { imagePrompt: raw, videoPrompt: raw, durationSec: defaultDurationSec, characters: extractHandles(raw) };
+    return { imagePrompt: raw, videoPrompt: raw, durationSec: defaultDurationSec, action: '', characters: extractHandles(raw) };
   }
   if (!isObject(raw)) throw new Error(`Cảnh ${index + 1}: định dạng không hợp lệ`);
 
@@ -62,6 +63,7 @@ function toScene(raw: unknown, index: number, defaultDurationSec: number): NewFl
   if (!imagePrompt && !videoPrompt) throw new Error(`Cảnh ${index + 1}: thiếu prompt ảnh và prompt video`);
 
   const duration = asPositiveNumber(pick(raw, DURATION_KEYS));
+  const action = asText(pick(raw, ACTION_KEYS)).trim();
   const characters = [
     ...new Set([...asHandles(pick(raw, CHARACTER_KEYS)), ...extractHandles(`${imagePrompt} ${videoPrompt}`)]),
   ];
@@ -69,6 +71,7 @@ function toScene(raw: unknown, index: number, defaultDurationSec: number): NewFl
     imagePrompt: imagePrompt || videoPrompt,
     videoPrompt: videoPrompt || imagePrompt,
     durationSec: duration ? Math.round(duration) : defaultDurationSec,
+    action,
     characters,
   };
 }

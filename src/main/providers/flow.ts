@@ -16,7 +16,7 @@ export interface FlowRunner {
   generate(
     account: FlowAccountHandle,
     req: GenerateRequest,
-    ctx: { signal: AbortSignal; report(message: string): void },
+    ctx: { signal: AbortSignal; report(message: string): void; progress(value: number, message?: string): void },
   ): Promise<RemoteAsset[]>;
 }
 

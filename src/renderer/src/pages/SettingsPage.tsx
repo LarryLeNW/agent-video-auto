@@ -45,6 +45,15 @@ export function SettingsPage() {
             </button>
           </div>
         </Field>
+        <Field label="Chế độ trang trình duyệt (Flow / ChatGPT / Gemini)">
+          <select
+            value={draft.browserPageMode}
+            onChange={(e) => setDraft({ ...draft, browserPageMode: e.target.value as Settings['browserPageMode'] })}
+          >
+            <option value="debug">Debug — hiện cửa sổ để theo dõi</option>
+            <option value="production">Production — chạy ẩn nền</option>
+          </select>
+        </Field>
         <Field label="AI tạo nhân vật từ văn bản">
           <div className="row">
             <select

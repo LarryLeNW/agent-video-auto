@@ -1,11 +1,15 @@
 import { dialog, ipcMain, type BrowserWindow, type OpenDialogOptions } from 'electron';
 import { readFile } from 'node:fs/promises';
 import { EVENT_CHANNEL, type ApiHandlers, type AppEvent, type Channel, type Entity } from '../../shared/ipc';
-import { FLOW_ACCOUNT_PROVIDER, type Job, type LibraryInput, type LibraryKind } from '../../shared/types';
+import { CHATGPT_ACCOUNT_PROVIDER, FLOW_ACCOUNT_PROVIDER, GEMINI_ACCOUNT_PROVIDER, type Job, type LibraryInput, type LibraryKind } from '../../shared/types';
+import { newChatGPTSecret } from '../chatgpt/session';
+import { newGeminiSecret } from '../gemini/session';
 import { newFlowSecret } from '../flow/session';
 import { parseImport } from '../library/import';
 import type { AppServices } from '../services/container';
+import type { ChatGPTWindows } from './chatgpt-window';
 import type { FlowWindows } from './flow-window';
+import type { GeminiWindows } from './gemini-window';
 
 type HandlerMap = {
   [C in Channel]: (
@@ -13,11 +17,27 @@ type HandlerMap = {
   ) => ReturnType<ApiHandlers[C]> | Promise<ReturnType<ApiHandlers[C]>>;
 };
 
-export function registerIpc(app: AppServices, getWindow: () => BrowserWindow | null, flowWindows: FlowWindows): void {
+export function registerIpc(
+  app: AppServices,
+  getWindow: () => BrowserWindow | null,
+  flowWindows: FlowWindows,
+  chatgptWindows: ChatGPTWindows,
+  geminiWindows: GeminiWindows,
+): void {
   const { repos } = app;
   const flowAccount = (id: number) => {
     const account = repos.accounts.get(id);
     if (account?.providerId !== FLOW_ACCOUNT_PROVIDER) throw new Error('Không phải tài khoản Google Flow');
+    return account;
+  };
+  const chatgptAccount = (id: number) => {
+    const account = repos.accounts.get(id);
+    if (account?.providerId !== CHATGPT_ACCOUNT_PROVIDER) throw new Error('Không phải tài khoản ChatGPT');
+    return account;
+  };
+  const geminiAccount = (id: number) => {
+    const account = repos.accounts.get(id);
+    if (account?.providerId !== GEMINI_ACCOUNT_PROVIDER) throw new Error('Không phải tài khoản Gemini');
     return account;
   };
   const mutate = <T>(entity: Entity, result: T): T => {
@@ -49,6 +69,15 @@ export function registerIpc(app: AppServices, getWindow: () => BrowserWindow | n
     'characters:list': () => repos.characters.list(),
     'characters:create': (input) => mutate('characters', repos.characters.create(input)),
     'characters:update': (id, patch) => mutate('characters', repos.characters.update(id, patch)),
+    'characters:importImage': async (id) => {
+      const picked = await showOpen({
+        title: 'Chọn ảnh nhân vật',
+        properties: ['openFile'],
+        filters: [{ name: 'Ảnh', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+      });
+      if (picked.canceled || !picked.filePaths[0]) return null;
+      return mutate('characters', await app.characters.importImage(id, picked.filePaths[0]));
+    },
     'characters:remove': (ids) => mutate('characters', repos.characters.remove(ids)),
     'characters:generate': (ids, opts) => mutate('characters', app.characters.generate(ids, opts)),
     'characters:fromText': (text, promptId) => app.characters.fromText(text, promptId),
@@ -63,6 +92,19 @@ export function registerIpc(app: AppServices, getWindow: () => BrowserWindow | n
     'flow:projects': () => repos.flow.projects(),
     'flow:list': (project) => repos.flow.list(project),
     'flow:importScript': (scriptId, project) => mutate('flow', app.flow.importScript(scriptId, project)),
+    'flow:renameProject': (oldName, newName) => mutate('flow', app.flow.renameProject(oldName, newName)),
+    'flow:loadMediaFromDir': async (project, dir) => {
+      let folder = dir;
+      if (!folder) {
+        const picked = await showOpen({
+          title: 'Chọn thư mục chứa ảnh / video đã tạo',
+          properties: ['openDirectory'],
+        });
+        if (picked.canceled || !picked.filePaths[0]) return null;
+        folder = picked.filePaths[0];
+      }
+      return mutate('flow', await app.flow.loadMediaFromDir(project, folder));
+    },
     'flow:update': (id, patch) => mutate('flow', repos.flow.update(id, patch)),
     'flow:remove': (ids) => mutate('flow', repos.flow.remove(ids)),
     'flow:generateImages': (ids, opts) => mutate('flow', app.flow.generateImages(ids, opts)),
@@ -75,10 +117,12 @@ export function registerIpc(app: AppServices, getWindow: () => BrowserWindow | n
       return mutate('accounts', repos.accounts.view(id));
     },
     'accounts:remove': async (ids) => {
-      // A removed Flow account takes its Google sign-in with it.
+      // Removing a browser account also deletes that profile's local sign-in session.
       for (const id of ids) {
         const account = repos.accounts.get(id);
         if (account?.providerId === FLOW_ACCOUNT_PROVIDER) await flowWindows.signOut(account).catch(() => {});
+        if (account?.providerId === CHATGPT_ACCOUNT_PROVIDER) await chatgptWindows.signOut(account).catch(() => {});
+        if (account?.providerId === GEMINI_ACCOUNT_PROVIDER) await geminiWindows.signOut(account).catch(() => {});
       }
       return mutate('accounts', repos.accounts.remove(ids));
     },
@@ -107,6 +151,44 @@ export function registerIpc(app: AppServices, getWindow: () => BrowserWindow | n
       return status;
     },
     'flowAuth:signOut': (id) => flowWindows.signOut(flowAccount(id)),
+
+    'chatgptAuth:add': (label) =>
+      mutate('accounts', repos.accounts.create({ providerId: CHATGPT_ACCOUNT_PROVIDER, label, secret: newChatGPTSecret() })),
+    'chatgptAuth:open': (id) => chatgptWindows.open(chatgptAccount(id)),
+    'chatgptAuth:status': async (id) => chatgptWindows.status(chatgptAccount(id)),
+    'chatgptAuth:importCookies': async (id) => {
+      const account = chatgptAccount(id);
+      const picked = await showOpen({
+        title: 'Chọn file cookie ChatGPT đã xuất từ trình duyệt',
+        properties: ['openFile'],
+        filters: [{ name: 'Cookie JSON', extensions: ['json', 'txt'] }],
+      });
+      if (picked.canceled || !picked.filePaths[0]) return null;
+      const result = await chatgptWindows.importCookies(account, await readFile(picked.filePaths[0], 'utf8'));
+      if (result.signedIn && account.status === 'dead') repos.accounts.setStatus(id, 'active', { lastError: null });
+      app.changed('accounts');
+      return result;
+    },
+    'chatgptAuth:signOut': (id) => chatgptWindows.signOut(chatgptAccount(id)),
+
+    'geminiAuth:add': (label) =>
+      mutate('accounts', repos.accounts.create({ providerId: GEMINI_ACCOUNT_PROVIDER, label, secret: newGeminiSecret() })),
+    'geminiAuth:open': (id) => geminiWindows.open(geminiAccount(id)),
+    'geminiAuth:status': async (id) => geminiWindows.status(geminiAccount(id)),
+    'geminiAuth:importCookies': async (id) => {
+      const account = geminiAccount(id);
+      const picked = await showOpen({
+        title: 'Chọn file cookie Google đã xuất từ trình duyệt',
+        properties: ['openFile'],
+        filters: [{ name: 'Cookie JSON', extensions: ['json', 'txt'] }],
+      });
+      if (picked.canceled || !picked.filePaths[0]) return null;
+      const result = await geminiWindows.importCookies(account, await readFile(picked.filePaths[0], 'utf8'));
+      if (result.signedIn && account.status === 'dead') repos.accounts.setStatus(id, 'active', { lastError: null });
+      app.changed('accounts');
+      return result;
+    },
+    'geminiAuth:signOut': (id) => geminiWindows.signOut(geminiAccount(id)),
 
     'jobs:list': () => app.jobs.list(),
     'jobs:cancel': (ids) => app.engine.cancel(ids),

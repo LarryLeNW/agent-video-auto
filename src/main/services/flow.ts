@@ -1,7 +1,9 @@
-import { join } from 'node:path';
+import { readdir } from 'node:fs/promises';
+import { extname, join, parse } from 'node:path';
 import type {
   FlowChain,
   FlowItem,
+  FlowMediaLoadResult,
   GenerateOptions,
   ImageOptions,
   Job,
@@ -30,6 +32,18 @@ export function addVoices(prompt: string, voices: [handle: string, voice: string
   return `${prompt.trim()}\n\nVoices: ${voices.map(([h, v]) => `${h}: ${v}`).join('; ')}`;
 }
 
+const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const VIDEO_EXT = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi']);
+
+/** Extracts a leading scene index from filenames like "001.mp4", "001_12.png", "scene_005.mp4", or "step-3.webp". */
+export function parseSceneIndex(filePath: string): number | null {
+  const stem = parse(filePath).name;
+  const match = stem.match(/^(?:scene|step|clip|shot|img|vid)?[\s_-]*0*(\d+)(?:\D|$)/i);
+  if (!match) return null;
+  const idx = Number(match[1]);
+  return Number.isInteger(idx) && idx > 0 ? idx : null;
+}
+
 export class FlowService {
   constructor(
     private readonly flow: FlowRepo,
@@ -45,6 +59,50 @@ export class FlowService {
     const parsed = parseScript(script.content);
     const name = (project?.trim() || parsed.title || script.name).trim();
     return { project: name, count: this.flow.insertMany(name, parsed.scenes) };
+  }
+
+  renameProject(oldName: string, newName: string): { project: string; count: number } {
+    const project = newName.trim();
+    if (!project) throw new Error('Tên dự án không được để trống');
+    return { project, count: this.flow.renameProject(oldName, project) };
+  }
+
+  /**
+   * Scans `dir` (and immediate subfolders such as "images"/"videos") for numbered image and video files,
+   * attaching them to matching Flow rows by scene index (`idx`). Skips "Upscale" and hidden folders.
+   */
+  async loadMediaFromDir(project: string, dir: string): Promise<FlowMediaLoadResult> {
+    const items = this.flow.list(project);
+    if (items.length === 0) throw new Error('Dự án chưa có dòng nào để gắn ảnh/video');
+    const byIdx = new Map(items.map((it) => [it.idx, it]));
+    const imageMap = new Map<number, string>();
+    const videoMap = new Map<number, string>();
+
+    const scan = async (folder: string, depth: number) => {
+      const entries = await readdir(folder, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.name.startsWith('.')) continue;
+        const full = join(folder, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < 1 && entry.name.toLowerCase() !== 'upscale' && entry.name.toLowerCase() !== 'frames') {
+            await scan(full, depth + 1);
+          }
+          continue;
+        }
+        if (entry.name.includes('.part.')) continue;
+        const ext = extname(entry.name).toLowerCase();
+        const idx = parseSceneIndex(entry.name);
+        if (idx === null || !byIdx.has(idx)) continue;
+        if (IMAGE_EXT.has(ext)) imageMap.set(idx, full);
+        else if (VIDEO_EXT.has(ext)) videoMap.set(idx, full);
+      }
+    };
+
+    await scan(dir, 0);
+    for (const [idx, path] of imageMap) this.flow.setMedia(byIdx.get(idx)!.id, 'image', path);
+    for (const [idx, path] of videoMap) this.flow.setMedia(byIdx.get(idx)!.id, 'video', path);
+    return { matchedImages: imageMap.size, matchedVideos: videoMap.size };
   }
 
   /** Sequential: only the first row starts now; each finished row starts the next (see onJobFinished). */
@@ -116,16 +174,22 @@ export class FlowService {
   }
 
   private enqueueVideo(item: FlowItem, opts: VideoOptions, remaining: number[], previousVideo: string | null): Job {
-    const startImage = !previousVideo && opts.imageToVideo && item.imagePath ? [item.imagePath] : [];
+    const route = opts.actionRoutes?.[item.action.trim().toLowerCase()];
     const job = this.engine.enqueue({
       spec: {
         kind: 'generate',
         input: {
           ...this.baseInput(item, opts, 'videos'),
+          ...(route && {
+            providerId: route.providerId,
+            model: route.model || undefined,
+            quality: route.quality || undefined,
+          }),
           media: 'video',
           prompt: opts.withVoices ? this.withVoices(item) : item.videoPrompt,
           durationSec: item.durationSec,
-          referenceImages: startImage,
+          referenceImages: this.characterImages(item.characters),
+          ...(!previousVideo && opts.imageToVideo && item.imagePath && { startFrameImage: item.imagePath }),
           ...(previousVideo && { startFrameFromVideo: previousVideo }),
         },
       },

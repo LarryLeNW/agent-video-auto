@@ -1,6 +1,8 @@
 import type { ProviderInfo } from '../../shared/types';
 import { AppError } from '../errors';
 import { createFlowProvider, type FlowRunner } from './flow';
+import { createChatGPTImageProvider, type ChatGPTRunner } from './chatgpt';
+import { createGeminiImageProvider, type GeminiRunner } from './gemini';
 import { createMockProvider } from './mock';
 import type { GenerationProvider } from './types';
 
@@ -25,13 +27,19 @@ export class ProviderRegistry {
 }
 
 /**
- * Images and videos come from Google Flow only, driven in the account's app window (`flow` is null outside
- * Electron: the Flow providers are then listed but fail their jobs). The mock providers are for testing.
+ * Google Flow handles images and videos, and ChatGPT handles images, through their account browser windows.
+ * The mock providers are for offline UI and queue work.
  */
-export function createDefaultRegistry(flow: FlowRunner | null = null): ProviderRegistry {
+export function createDefaultRegistry(
+  flow: FlowRunner | null = null,
+  chatgpt: ChatGPTRunner | null = null,
+  gemini: GeminiRunner | null = null,
+): ProviderRegistry {
   return new ProviderRegistry()
     .register(createFlowProvider('image', flow))
     .register(createFlowProvider('video', flow))
+    .register(createChatGPTImageProvider(chatgpt))
+    .register(createGeminiImageProvider(gemini))
     .register(createMockProvider('image'))
     .register(createMockProvider('video'));
 }

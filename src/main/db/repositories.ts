@@ -216,6 +216,7 @@ interface FlowRow {
   image_prompt: string;
   video_prompt: string;
   duration_sec: number;
+  action: string;
   characters: string;
   image_path: string | null;
   video_path: string | null;
@@ -233,6 +234,7 @@ const toFlowItem = (r: FlowRow): FlowItem => ({
   imagePrompt: r.image_prompt,
   videoPrompt: r.video_prompt,
   durationSec: r.duration_sec,
+  action: r.action ?? '',
   characters: JSON.parse(r.characters) as string[],
   imagePath: r.image_path,
   videoPath: r.video_path,
@@ -254,6 +256,7 @@ export interface NewFlowItem {
   imagePrompt: string;
   videoPrompt: string;
   durationSec: number;
+  action?: string;
   characters: string[];
 }
 
@@ -293,12 +296,21 @@ export class FlowRepo {
         .prepare('SELECT COALESCE(MAX(idx), 0) + 1 AS next FROM flow_items WHERE project = ?')
         .get(project) as { next: number };
       const stmt = this.db.prepare(
-        `INSERT INTO flow_items (project, idx, image_prompt, video_prompt, duration_sec, characters, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO flow_items (project, idx, image_prompt, video_prompt, duration_sec, action, characters, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const now = Date.now();
       items.forEach((it, i) =>
-        stmt.run(project, next + i, it.imagePrompt, it.videoPrompt, it.durationSec, JSON.stringify(it.characters), now),
+        stmt.run(
+          project,
+          next + i,
+          it.imagePrompt,
+          it.videoPrompt,
+          it.durationSec,
+          it.action ?? '',
+          JSON.stringify(it.characters),
+          now,
+        ),
       );
       return items.length;
     });
@@ -309,9 +321,25 @@ export class FlowRepo {
       image_prompt: patch.imagePrompt,
       video_prompt: patch.videoPrompt,
       duration_sec: patch.durationSec,
+      action: patch.action,
       characters: patch.characters && JSON.stringify(patch.characters),
     });
     return mustExist(this.get(id), 'Dòng flow');
+  }
+
+  /** Attaches an image or video file loaded from disk without requiring a job id. */
+  setMedia(id: number, stage: FlowStage, path: string): void {
+    const col = STAGE_COLUMNS[stage].path;
+    this.db.prepare(`UPDATE flow_items SET ${col} = ? WHERE id = ?`).run(path, id);
+  }
+
+  /** Renames a project (updates every row belonging to `oldName`). */
+  renameProject(oldName: string, newName: string): number {
+    const target = newName.trim();
+    if (!target) throw new Error('Tên dự án không được để trống');
+    if (oldName === target) return this.list(oldName).length;
+    const { changes } = this.db.prepare('UPDATE flow_items SET project = ? WHERE project = ?').run(target, oldName);
+    return Number(changes);
   }
 
   setJob(id: number, stage: FlowStage, jobId: number): void {

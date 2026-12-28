@@ -41,6 +41,7 @@ export function createGenerateTask(deps: GenerateTaskDeps): TaskHandler<'generat
       signal: ctx.signal,
       fetch: http,
       report: (message) => ctx.setStatus('running', message),
+      progress: (value, message) => ctx.progress(value, message),
     };
     try {
       let assets: RemoteAsset[] | undefined;
@@ -48,17 +49,27 @@ export function createGenerateTask(deps: GenerateTaskDeps): TaskHandler<'generat
 
       if (!remoteId) {
         const { prompt, media, aspectRatio, durationSec, quality, model } = input;
-        let referenceImages = input.referenceImages;
+        let startFrameImage = input.startFrameImage;
         if (input.startFrameFromVideo) {
           ctx.setStatus('running', 'Lấy khung cuối của video trước');
           if (!deps.extractLastFrame) throw new AppError('tool_missing', 'Không có ffmpeg để lấy khung cuối video');
           const frame = join(input.outputDir, 'frames', `${input.fileStem}_${job.id}_start.png`);
           await deps.extractLastFrame(input.startFrameFromVideo, frame, ctx.signal);
-          referenceImages = [frame, ...(referenceImages ?? [])];
+          startFrameImage = frame;
         }
         ctx.setStatus('running', lease ? `Gửi yêu cầu (${lease.account.label})` : 'Gửi yêu cầu');
         const submitted = await provider.submit(
-          { prompt, media, aspectRatio, durationSec, quality, model, referenceImages },
+          {
+            prompt,
+            media,
+            aspectRatio,
+            durationSec,
+            quality,
+            model,
+            referenceImages: input.referenceImages,
+            startFrameImage,
+            recoverExisting: job.attempts > 0 && provider.info.id === 'flow-video',
+          },
           pctx,
         );
         if (submitted.type === 'done') assets = submitted.assets;

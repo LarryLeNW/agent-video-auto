@@ -6,11 +6,14 @@ import { FLOW_ACCOUNT_PROVIDER, type Job } from '../src/shared/types';
 import { AccountPool } from '../src/main/accounts/pool';
 import { openDatabase } from '../src/main/db/database';
 import { AccountsRepo } from '../src/main/db/repositories';
-import { classifyFlowError, mediaExt, parseFlowBody, scanFlowJson } from '../src/main/flow/media-scan';
-import { isFlowApiUrl, NetworkWatch, type Cdp } from '../src/main/flow/network-watch';
+import { isProjectUrl, openProject, runFlowJob, type FlowTab } from '../src/main/flow/driver';
+import { findButton, findCreditConfirmation, findMenuTrigger, findProjectLink, materializePageMedia, readPageMediaCandidates, readPageSummary } from '../src/main/flow/page-scripts';
+import { classifyFlowError, mediaExt, parseFlowBody, parseFlowStream, scanFlowJson } from '../src/main/flow/media-scan';
+import { isFlowApiUrl, isFlowMediaAssetUrl, NetworkWatch, type Cdp } from '../src/main/flow/network-watch';
 import { JobEngine } from '../src/main/jobs/engine';
 import { JobStore } from '../src/main/jobs/store';
 import { createGenerateTask } from '../src/main/jobs/tasks/generate';
+import { prepareFlowPage } from '../src/main/flow/recipe';
 import { createFlowProvider, type FlowRunner } from '../src/main/providers/flow';
 import { ProviderRegistry } from '../src/main/providers/registry';
 import { plainSecretBox } from '../src/main/secrets';
@@ -22,6 +25,25 @@ describe('Flow responses', () => {
     expect(parseFlowBody(`)]}'\n{"a":1}`)).toEqual({ a: 1 });
     expect(parseFlowBody('<html>')).toBeUndefined();
     expect(parseFlowBody('{broken')).toBeUndefined();
+  });
+
+  it('unwraps a length-framed batchexecute response and scans nested JSON strings', () => {
+    const inner = JSON.stringify({ generatedMedia: { fifeUrl: gcs('image/batched'), mediaGenerationId: 'CAM-BATCH' } });
+    const payload = JSON.stringify([['wrb.fr', 'rpcid', inner, null, null, null, 'generic']]);
+    const parsed = parseFlowBody(`)]}'\n${Buffer.byteLength(payload)}\n${payload}`);
+
+    expect(scanFlowJson(parsed).media).toEqual([
+      { kind: 'image', url: gcs('image/batched'), key: 'CAM-BATCH', owner: undefined },
+    ]);
+  });
+
+  it('reads all length-framed JSON payloads from a streaming response', () => {
+    const pending = JSON.stringify({ operations: [{ operation: { name: 'stream-op' }, status: 'MEDIA_GENERATION_STATUS_PENDING' }] });
+    const done = JSON.stringify({ operations: [{ operation: { name: 'stream-op' }, status: 'MEDIA_GENERATION_STATUS_SUCCESSFUL' }] });
+    const body = `)]}'\n${Buffer.byteLength(pending)}\n${pending}\n${Buffer.byteLength(done)}\n${done}`;
+
+    expect(parseFlowStream(body)).toEqual([JSON.parse(pending), JSON.parse(done)]);
+    expect(parseFlowBody(body)).toEqual(JSON.parse(pending));
   });
 
   it('finds generated images with their media id', () => {
@@ -83,6 +105,16 @@ describe('Flow responses', () => {
     expect(classifyFlowError({ code: 500, message: 'x' }).code).toBe('server');
   });
 
+  it('does not classify a generate-credit confirmation as a quota error', () => {
+    const confirmation = 'This will generate 1 video, costing 18 credits. Do you want to proceed?';
+    expect(scanFlowJson(confirmation).problems).toEqual([]);
+    expect(scanFlowJson({ error: { message: confirmation } }).problems).toEqual([]);
+    expect(scanFlowJson({
+      operation: { name: 'confirm-op', error: { message: confirmation } },
+      status: 'MEDIA_GENERATION_STATUS_FAILED',
+    }).problems).toEqual([]);
+  });
+
   it('names files by their content', () => {
     expect(mediaExt(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0, 0]), 'image')).toBe('png');
     expect(mediaExt(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]), 'image')).toBe('jpg');
@@ -93,11 +125,28 @@ describe('Flow responses', () => {
 
   it('only watches the Flow API', () => {
     expect(isFlowApiUrl('https://aisandbox-pa.googleapis.com/v1/video:batchCheckAsyncVideoGenerationStatus')).toBe(true);
+    expect(isFlowApiUrl('https://aisandbox-pa-webchannel.clients6.google.com/v1/flowCreationAgent/streamCreationAgentChat/channel')).toBe(true);
     expect(isFlowApiUrl('https://flow.google.com/api/trpc/project.list')).toBe(true);
     expect(isFlowApiUrl('https://fonts.googleapis.com/css2?family=x')).toBe(true);
     expect(isFlowApiUrl('https://flow.google.com/main.js')).toBe(false);
     expect(isFlowApiUrl('https://www.google-analytics.com/collect')).toBe(false);
     expect(isFlowApiUrl('https://googleapis.com.evil.example/x')).toBe(false);
+    expect(isFlowApiUrl('https://clients6.google.com.evil.example/x')).toBe(false);
+    expect(isFlowApiUrl('https://clients6.google.com/other-rpc')).toBe(false);
+  });
+
+  it('recognizes video assets delivered outside Flow API responses', async () => {
+    const { cdp, respond } = fakeCdp();
+    const watch = new NetworkWatch(cdp);
+    const videoUrl = 'https://rr.googlevideo.com/videoplayback?id=flow-result';
+    expect(isFlowMediaAssetUrl(videoUrl)).toBe(true);
+
+    watch.arm();
+    respond('GET', videoUrl, 200, undefined, 'video/mp4');
+    await watch.settle();
+
+    expect(watch.media()).toEqual([{ kind: 'video', url: videoUrl, key: 'https://rr.googlevideo.com/videoplayback', mime: 'video/mp4' }]);
+    watch.dispose();
   });
 });
 
@@ -119,14 +168,21 @@ function fakeCdp() {
     },
   };
   const emit = (method: string, params: Record<string, unknown>) => listeners.forEach((l) => l(method, params));
-  const respond = (method: string, url: string, status: number, body?: unknown) => {
+  const respond = (method: string, url: string, status: number, body?: unknown, mimeType?: string) => {
     const requestId = String(++next);
     emit('Network.requestWillBeSent', { requestId, request: { url, method } });
-    emit('Network.responseReceived', { requestId, response: { status, mimeType: body === undefined ? 'text/html' : 'application/json' } });
-    if (body !== undefined) bodies.set(requestId, JSON.stringify(body));
+    emit('Network.responseReceived', { requestId, response: { status, mimeType: mimeType ?? (body === undefined ? 'text/html' : 'application/json') } });
+    if (body !== undefined) bodies.set(requestId, typeof body === 'string' ? body : JSON.stringify(body));
     emit('Network.loadingFinished', { requestId });
   };
-  return { cdp, respond, listeners };
+  const failWithBody = (method: string, url: string, status: number, body: string, mimeType: string, errorText = 'net::ERR_ABORTED') => {
+    const requestId = String(++next);
+    emit('Network.requestWillBeSent', { requestId, request: { url, method } });
+    emit('Network.responseReceived', { requestId, response: { status, mimeType } });
+    bodies.set(requestId, body);
+    emit('Network.loadingFailed', { requestId, errorText });
+  };
+  return { cdp, respond, failWithBody, listeners };
 }
 
 const API = 'https://aisandbox-pa.googleapis.com/v1';
@@ -158,6 +214,22 @@ describe('NetworkWatch', () => {
     expect(watch.media()).toEqual([]);
   });
 
+  it('captures new Flow WebP assets while ignoring image assets already in the project', async () => {
+    const { cdp, respond } = fakeCdp();
+    const watch = new NetworkWatch(cdp);
+    const oldImage = 'https://flow.google.com/asb/old=s1600-rw';
+    const newImage = 'https://flow.google.com/asb/new=s1600-rw';
+    respond('GET', oldImage, 200, undefined, 'image/webp');
+    await watch.settle();
+
+    watch.arm();
+    respond('GET', oldImage, 200, undefined, 'image/webp');
+    respond('GET', newImage, 200, undefined, 'image/webp');
+    await watch.settle();
+
+    expect(watch.media()).toEqual([{ kind: 'image', url: newImage, key: newImage }]);
+  });
+
   it('tracks only operations started after arm, and failed calls without a body', async () => {
     const { cdp, respond } = fakeCdp();
     const watch = new NetworkWatch(cdp);
@@ -184,6 +256,27 @@ describe('NetworkWatch', () => {
     expect(watch.problems()).toEqual([{ code: 'server', message: expect.stringContaining('HTTP 503') }]);
   });
 
+  it('captures video results from completed frames in an aborted Flow WebChannel poll', async () => {
+    const { cdp, failWithBody } = fakeCdp();
+    const watch = new NetworkWatch(cdp);
+    const pending = JSON.stringify({ operations: [{ operation: { name: 'stream-op' }, status: 'MEDIA_GENERATION_STATUS_PENDING' }] });
+    const done = JSON.stringify({ operations: [{ operation: { name: 'stream-op', metadata: { video: { fifeUrl: gcs('video/stream-result'), mediaGenerationId: 'STREAM-VIDEO' } } }, status: 'MEDIA_GENERATION_STATUS_SUCCESSFUL' }] });
+    const body = `)]}'\n${Buffer.byteLength(pending)}\n${pending}\n${Buffer.byteLength(done)}\n${done}`;
+
+    watch.arm();
+    failWithBody(
+      'GET',
+      'https://aisandbox-pa-webchannel.clients6.google.com/v1/flowCreationAgent/streamCreationAgentChat/channel',
+      200,
+      body,
+      'text/plain',
+    );
+    await watch.settle();
+
+    expect(watch.operations()).toEqual([{ name: 'stream-op', state: 'done' }]);
+    expect(watch.media().map((media) => media.key)).toEqual(['STREAM-VIDEO']);
+  });
+
   it('stops listening when disposed', () => {
     const { cdp, listeners } = fakeCdp();
     const watch = new NetworkWatch(cdp);
@@ -191,6 +284,49 @@ describe('NetworkWatch', () => {
     watch.dispose();
     expect(listeners.size).toBe(0);
   });
+});
+
+describe('Flow page media retrieval', () => {
+  it('finds a newly rendered video blob and copies its bytes for Electron to save', async () => {
+    const globals = globalThis as Record<string, unknown>;
+    const originalDocument = globals.document;
+    const originalLocation = globals.location;
+    const originalFetch = globalThis.fetch;
+    const blobUrl = 'blob:https://flow.google.com/generated-1';
+    const video = {
+      tagName: 'VIDEO',
+      currentSrc: blobUrl,
+      src: '',
+      getAttribute: () => null,
+      closest: () => null,
+      shadowRoot: null,
+    };
+    try {
+      globals.location = { href: 'https://flow.google.com/project/test-123' };
+      globals.document = {
+        querySelectorAll: (selector: string) => selector === 'video, source, img, a[href]' ? [video] : [],
+      };
+      const [candidate] = readPageMediaCandidates('video');
+      expect(candidate).toEqual({ key: blobUrl, url: blobUrl, mime: 'video/mp4', tag: 'video' });
+
+      globalThis.fetch = (async () => ({
+        ok: true,
+        arrayBuffer: async () => new Uint8Array([0, 1, 2, 3]).buffer,
+        headers: { get: () => 'video/mp4' },
+      })) as unknown as typeof fetch;
+      expect(await materializePageMedia(candidate, 'video')).toEqual({
+        kind: 'video',
+        key: blobUrl,
+        data: 'AAECAw==',
+        mime: 'video/mp4',
+      });
+    } finally {
+      globals.document = originalDocument;
+      globals.location = originalLocation;
+      globalThis.fetch = originalFetch;
+    }
+  });
+
 });
 
 describe('Flow provider', () => {
@@ -247,10 +383,537 @@ describe('Flow provider', () => {
   it('fails clearly outside the app and when no Flow account exists', async () => {
     const offline = createFlowProvider('image', null);
     expect(offline.info).toMatchObject({ implemented: false, requiresAccount: true, accountProvider: FLOW_ACCOUNT_PROVIDER });
-    const ctx = { secret: null, account: null, signal: new AbortController().signal, fetch, report: () => {} };
+    const ctx = { secret: null, account: null, signal: new AbortController().signal, fetch, report: () => {}, progress: () => {} };
     const req = { media: 'image' as const, prompt: 'x', aspectRatio: '16:9' as const };
     await expect(offline.submit(req, ctx)).rejects.toMatchObject({ code: 'not_implemented' });
     const online = createFlowProvider('image', { generate: async () => [] });
     await expect(online.submit(req, ctx)).rejects.toMatchObject({ code: 'no_account' });
+  });
+});
+
+describe('Flow openProject navigation', () => {
+  it('accepts real project URLs and rejects home, list, and about pages', () => {
+    expect(isProjectUrl('https://flow.google.com/')).toBe(false);
+    expect(isProjectUrl('https://flow.google.com/home')).toBe(false);
+    expect(isProjectUrl('https://flow.google.com/projects')).toBe(false);
+    expect(isProjectUrl('https://flow.google.com/projects/')).toBe(false);
+    expect(isProjectUrl('https://flow.google.com/about')).toBe(false);
+    expect(isProjectUrl('https://flow.google.com/about/features')).toBe(false);
+    expect(isProjectUrl('https://other.example/project/123')).toBe(false);
+    expect(isProjectUrl('https://flow.google.com/project/abc-123')).toBe(true);
+    expect(isProjectUrl('https://flow.google.com/projects/abc-123')).toBe(true);
+  });
+
+  function fakeFlowTab(opts: {
+    startUrl: string;
+    onEvaluate: (expression: string) => unknown;
+    onClick?: (x: number, y: number) => void;
+    onLoad?: (url: string) => void;
+    watch?: NetworkWatch;
+  }) {
+    let url = opts.startUrl;
+    const loaded: string[] = [];
+    const clicks: { x: number; y: number }[] = [];
+    const tab: FlowTab = {
+      url: () => url,
+      load: async (next) => {
+        url = next;
+        loaded.push(next);
+        opts.onLoad?.(next);
+      },
+      reveal: () => {},
+      watch: opts.watch ?? new NetworkWatch({ send: async () => ({} as never), onEvent: () => () => {} }),
+      cdp: {
+        onEvent: () => () => {},
+        send: async <T>(method: string, params?: Record<string, unknown>) => {
+          if (method === 'Runtime.evaluate') {
+            return { result: { value: opts.onEvaluate(String(params?.expression ?? '')) } } as T;
+          }
+          if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseReleased') {
+            const x = Number(params.x);
+            const y = Number(params.y);
+            clicks.push({ x, y });
+            opts.onClick?.(x, y);
+          }
+          return {} as T;
+        },
+      },
+    };
+    return { tab, loaded, clicks, setUrl: (next: string) => { url = next; } };
+  }
+
+  it('retrieves a prior retry result that matches its prompt without submitting Generate again', async () => {
+    const { cdp } = fakeCdp();
+    const watch = new NetworkWatch(cdp);
+    const promptText = 'Scene 1 - 6s. A squirrel hops onto her palm in a sunlit garden.';
+    const prompt = { x: 300, y: 700, w: 500, h: 70, text: promptText, descriptor: 'TEXTAREA' };
+    const candidate = {
+      key: 'blob:https://flow.google.com/existing-video',
+      url: 'blob:https://flow.google.com/existing-video',
+      mime: 'video/mp4',
+      context: `Earlier prompt: Create a video (6s, 16:9): ${promptText}`,
+    };
+    let prepared = false;
+    const { tab, clicks } = fakeFlowTab({
+      startUrl: 'https://flow.google.com/project/test-123',
+      watch,
+      onEvaluate: (expr) => {
+        if (expr.includes('function readPageMediaCandidates')) return [candidate];
+        if (expr.includes('function materializePageMedia')) return { kind: 'video', key: candidate.key, data: 'AAECAw==', mime: 'video/mp4' };
+        if (expr.includes('function readPage')) return { href: 'https://flow.google.com/project/test-123', signedOut: false, prompt, captcha: false };
+        return null;
+      },
+    });
+
+    const videos = await runFlowJob(tab, {
+      media: 'video',
+      prompt: promptText,
+      aspectRatio: '16:9',
+      recoverExisting: true,
+    }, {
+      signal: new AbortController().signal,
+      report: () => {},
+      progress: () => {},
+      projectUrl: 'https://flow.google.com/project/test-123',
+      saveProjectUrl: () => {},
+      prepare: async () => { prepared = true; },
+    });
+
+    expect(videos).toEqual([{ kind: 'video', key: candidate.key, data: 'AAECAw==', mime: 'video/mp4' }]);
+    expect(prepared).toBe(false);
+    expect(clicks).toEqual([]);
+    watch.dispose();
+  }, 15_000);
+
+  it('clicks the matching Flow card Download control and captures its video request on retry', async () => {
+    const { cdp, respond } = fakeCdp();
+    const watch = new NetworkWatch(cdp);
+    const promptText = 'Scene 1 - 6s. A squirrel hops onto her palm in a sunlit garden.';
+    const prompt = { x: 300, y: 700, w: 500, h: 70, text: promptText, descriptor: 'TEXTAREA' };
+    const download = { x: 600, y: 420, w: 48, h: 48 };
+    const preview = {
+      key: 'https://flow.google.com/asb/preview=s800-rw',
+      url: 'https://flow.google.com/asb/preview=s800-rw',
+      tag: 'img',
+      context: `Create a video: ${promptText}`,
+    };
+    const { tab, clicks } = fakeFlowTab({
+      startUrl: 'https://flow.google.com/project/test-123',
+      watch,
+      onEvaluate: (expr) => {
+        if (expr.includes('function readPageMediaCandidates')) return [preview];
+        if (expr.includes('function findPageVideoAction')) return { box: download, action: 'download' };
+        if (expr.includes('function readPage')) return { href: 'https://flow.google.com/project/test-123', signedOut: false, prompt, captcha: false };
+        return null;
+      },
+      onClick: (x, y) => {
+        if (x === download.x + download.w / 2 && y === download.y + download.h / 2) {
+          respond('GET', 'https://rr.googlevideo.com/videoplayback?id=existing', 200, undefined, 'video/mp4');
+        }
+      },
+    });
+
+    const videos = await runFlowJob(tab, {
+      media: 'video',
+      prompt: promptText,
+      aspectRatio: '16:9',
+      recoverExisting: true,
+    }, {
+      signal: new AbortController().signal,
+      report: () => {},
+      progress: () => {},
+      projectUrl: 'https://flow.google.com/project/test-123',
+      saveProjectUrl: () => {},
+    });
+
+    expect(videos).toEqual([{
+      kind: 'video',
+      url: 'https://rr.googlevideo.com/videoplayback?id=existing',
+      key: 'https://rr.googlevideo.com/videoplayback',
+      mime: 'video/mp4',
+    }]);
+    expect(clicks).toEqual([{ x: download.x + download.w / 2, y: download.y + download.h / 2 }]);
+    watch.dispose();
+  }, 15_000);
+
+  it('auto-approves the Flow credit confirmation and then captures the generated video', async () => {
+    const { cdp, respond } = fakeCdp();
+    const watch = new NetworkWatch(cdp);
+    const prompt = { x: 300, y: 700, w: 500, h: 70, text: 'Create a video (16:9): a scene', descriptor: 'TEXTAREA' };
+    const generate = { x: 500, y: 700, w: 100, h: 40 };
+    const approve = { x: 600, y: 400, w: 140, h: 48 };
+    let confirmationOpen = false;
+    let approvals = 0;
+    const { tab } = fakeFlowTab({
+      startUrl: 'https://flow.google.com/project/test-123',
+      watch,
+      onEvaluate: (expr) => {
+        if (expr.includes('function readPageMediaCandidates')) return [];
+        if (expr.includes('function readPage')) return { href: 'https://flow.google.com/project/test-123', signedOut: false, prompt, captcha: false };
+        if (expr.includes('function scrollButtonIntoView')) return generate;
+        if (expr.includes('function findCreditConfirmation')) return confirmationOpen ? approve : null;
+        if (expr.includes('function readFlowQuotaNotice')) return null;
+        if (expr.includes('function selectPromptText')) return true;
+        return null;
+      },
+      onClick: (x, y) => {
+        if (x === generate.x + generate.w / 2 && y === generate.y + generate.h / 2) {
+          confirmationOpen = true;
+        } else if (x === approve.x + approve.w / 2 && y === approve.y + approve.h / 2 && confirmationOpen) {
+          confirmationOpen = false;
+          approvals++;
+          respond('POST', `${API}/video:batchCheckAsyncVideoGenerationStatus`, 200, {
+            operations: [{
+              operation: { name: 'approved-op', metadata: { video: { fifeUrl: gcs('video/approved'), mediaGenerationId: 'APPROVED-VIDEO' } } },
+              status: 'MEDIA_GENERATION_STATUS_SUCCESSFUL',
+            }],
+          });
+        }
+      },
+    });
+
+    const videos = await runFlowJob(tab, { media: 'video', prompt: 'a scene', aspectRatio: '16:9' }, {
+      signal: new AbortController().signal,
+      report: () => {},
+      progress: () => {},
+      projectUrl: 'https://flow.google.com/project/test-123',
+      saveProjectUrl: () => {},
+    });
+
+    expect(approvals).toBe(1);
+    expect(videos.map((video) => video.key)).toEqual(['APPROVED-VIDEO']);
+    watch.dispose();
+  }, 15_000);
+
+  it('retrieves a completed video blob rendered in Flow when no API media URL is exposed', async () => {
+    const { cdp } = fakeCdp();
+    const watch = new NetworkWatch(cdp);
+    const prompt = { x: 300, y: 700, w: 500, h: 70, text: 'Create a video (16:9): a scene', descriptor: 'TEXTAREA' };
+    const generate = { x: 500, y: 700, w: 100, h: 40 };
+    const candidate = { key: 'blob:https://flow.google.com/generated-1', url: 'blob:https://flow.google.com/generated-1', mime: 'video/mp4' };
+    let generated = false;
+    const { tab } = fakeFlowTab({
+      startUrl: 'https://flow.google.com/project/test-123',
+      watch,
+      onEvaluate: (expr) => {
+        if (expr.includes('function readPageMediaCandidates')) return generated ? [candidate] : [];
+        if (expr.includes('function materializePageMedia')) {
+          return { kind: 'video', key: candidate.key, data: 'AAAA', mime: 'video/mp4' };
+        }
+        if (expr.includes('function readPage')) return { href: 'https://flow.google.com/project/test-123', signedOut: false, prompt, captcha: false };
+        if (expr.includes('function scrollButtonIntoView')) return generate;
+        if (expr.includes('function findCreditConfirmation')) return null;
+        if (expr.includes('function readFlowQuotaNotice')) return null;
+        if (expr.includes('function selectPromptText')) return true;
+        return null;
+      },
+      onClick: (x, y) => {
+        if (x === generate.x + generate.w / 2 && y === generate.y + generate.h / 2) generated = true;
+      },
+    });
+
+    const videos = await runFlowJob(tab, { media: 'video', prompt: 'a scene', aspectRatio: '16:9' }, {
+      signal: new AbortController().signal,
+      report: () => {},
+      progress: () => {},
+      projectUrl: 'https://flow.google.com/project/test-123',
+      saveProjectUrl: () => {},
+    });
+
+    expect(videos).toEqual([{ kind: 'video', key: candidate.key, data: 'AAAA', mime: 'video/mp4' }]);
+    watch.dispose();
+  }, 15_000);
+
+  it('selects Flow video mode before focusing the prompt field', async () => {
+    const prompt = { x: 300, y: 700, w: 500, h: 70, text: '', descriptor: 'TEXTAREA' };
+    const modeTrigger = { x: 20, y: 650, w: 50, h: 40, label: 'Generation mode' };
+    const videoOption = { x: 80, y: 650, w: 100, h: 40 };
+    const aspectOption = { x: 200, y: 650, w: 100, h: 40 };
+    let modeMenuOpen = false;
+    let videoModeSelected = false;
+    const clickOrder: string[] = [];
+    const { tab } = fakeFlowTab({
+      startUrl: 'https://flow.google.com/project/test-123',
+      onEvaluate: (expr) => {
+        if (expr.includes('function readPage')) {
+          return { href: 'https://flow.google.com/project/test-123', signedOut: false, prompt, captcha: false };
+        }
+        if (expr.includes('function findMenuOption')) {
+          if (!videoModeSelected) return modeMenuOpen ? videoOption : null;
+          return aspectOption;
+        }
+        if (expr.includes('function findMenuTrigger')) return videoModeSelected ? null : modeTrigger;
+        if (expr.includes('function selectPromptText')) return true;
+        if (expr.includes('function readNearbyControls')) return [];
+        return null;
+      },
+      onClick: (x, y) => {
+        if (y === modeTrigger.y + modeTrigger.h / 2 && x === modeTrigger.x + modeTrigger.w / 2) {
+          clickOrder.push('mode-trigger');
+          modeMenuOpen = true;
+        } else if (y === videoOption.y + videoOption.h / 2 && x === videoOption.x + videoOption.w / 2) {
+          clickOrder.push('video-option');
+          modeMenuOpen = false;
+          videoModeSelected = true;
+        } else if (y === prompt.y + prompt.h / 2 && x === prompt.x + prompt.w / 2) {
+          clickOrder.push('prompt');
+        }
+      },
+    });
+
+    await prepareFlowPage(tab, { media: 'video', prompt: 'a scene', aspectRatio: '16:9' }, new AbortController().signal);
+
+    expect(clickOrder.slice(0, 3)).toEqual(['mode-trigger', 'video-option', 'prompt']);
+  }, 15_000);
+
+  it('clicks the Videos media icon before focusing the prompt field', async () => {
+    const prompt = { x: 300, y: 700, w: 500, h: 70, text: '', descriptor: 'TEXTAREA' };
+    const videoIcon = { x: 20, y: 650, w: 50, h: 40, label: 'Video', popup: false };
+    const aspectOption = { x: 200, y: 650, w: 100, h: 40 };
+    let videoModeSelected = false;
+    const clickOrder: string[] = [];
+    const { tab } = fakeFlowTab({
+      startUrl: 'https://flow.google.com/project/test-123',
+      onEvaluate: (expr) => {
+        if (expr.includes('function readPage')) {
+          return { href: 'https://flow.google.com/project/test-123', signedOut: false, prompt, captcha: false };
+        }
+        if (expr.includes('function findButton') && expr.includes('videos?')) return videoIcon;
+        if (expr.includes('function findMenuOption')) return videoModeSelected ? aspectOption : null;
+        if (expr.includes('function selectPromptText')) return true;
+        if (expr.includes('function readNearbyControls')) return [];
+        return null;
+      },
+      onClick: (x, y) => {
+        if (x === videoIcon.x + videoIcon.w / 2 && y === videoIcon.y + videoIcon.h / 2) {
+          clickOrder.push('video-icon');
+          videoModeSelected = true;
+        } else if (x === prompt.x + prompt.w / 2 && y === prompt.y + prompt.h / 2) {
+          clickOrder.push('prompt');
+        }
+      },
+    });
+
+    await prepareFlowPage(tab, { media: 'video', prompt: 'a scene', aspectRatio: '16:9' }, new AbortController().signal);
+
+    expect(clickOrder.slice(0, 2)).toEqual(['video-icon', 'prompt']);
+  }, 15_000);
+
+  it('does not stay on home when clicking edit image fails to redirect, and waits for project SPA redirect', async () => {
+    let href = 'https://flow.google.com/';
+    let readCount = 0;
+    const saved: string[] = [];
+    const homePrompt = { x: 100, y: 100, w: 400, h: 80, text: '', descriptor: 'TEXTAREA' };
+    const editorBtn = { x: 10, y: 10, w: 120, h: 40 };
+    const newProjectBtn = { x: 200, y: 10, w: 120, h: 40 };
+
+    const { tab } = fakeFlowTab({
+      startUrl: href,
+      onEvaluate: (expr) => {
+        if (expr.includes('function readPage')) {
+          readCount++;
+          // After clicking New Project, simulate delayed SPA navigation on a subsequent poll.
+          if (href === 'https://flow.google.com/#creating' && readCount > 3) {
+            href = 'https://flow.google.com/project/new-123';
+          }
+          return { href, signedOut: false, prompt: homePrompt, captcha: false };
+        }
+        if (expr.includes('edit image')) return editorBtn;
+        if (expr.includes('new\\\\s+project')) return newProjectBtn;
+        return null;
+      },
+      onClick: (x, y) => {
+        if (x === 70 && y === 30) {
+          // Clicking edit image does NOT change href (stays on home page).
+          return;
+        }
+        if (x === 260 && y === 30) {
+          href = 'https://flow.google.com/#creating';
+          readCount = 0;
+        }
+      },
+    });
+
+    const state = await openProject(
+      tab,
+      {
+        signal: new AbortController().signal,
+        report: () => {},
+        progress: () => {},
+        projectUrl: null,
+        saveProjectUrl: (url) => saved.push(url),
+      },
+      { media: 'image', prompt: 'a cat', aspectRatio: '16:9' },
+    );
+
+    expect(state.href).toBe('https://flow.google.com/project/new-123');
+    expect(saved).toEqual(['https://flow.google.com/project/new-123']);
+  }, 15_000);
+
+  it('matches Flow buttons even when aria-label repeats textContent (e.g. "Dự án Dự án") and accepts Vietnamese/path project links', () => {
+    const mkEl = (opts: { aria?: string; title?: string; text?: string; href?: string; display?: string }) => ({
+      getBoundingClientRect: () => ({ left: 10, top: 10, right: 110, bottom: 50, width: 100, height: 40 }),
+      getAttribute: (name: string) => (name === 'aria-label' ? opts.aria ?? null : name === 'title' ? opts.title ?? null : null),
+      closest: () => null,
+      textContent: opts.text ?? '',
+      disabled: false,
+      href: opts.href,
+      display: opts.display ?? 'block',
+    });
+
+    const origDoc = (globalThis as Record<string, unknown>).document;
+    const origGcs = (globalThis as Record<string, unknown>).getComputedStyle;
+    const origH = (globalThis as Record<string, unknown>).innerHeight;
+    try {
+      const btn = mkEl({ aria: 'Dự án', text: 'Dự án' });
+      const card = mkEl({ aria: 'Mở dự án: Demo', text: 'Demo', href: 'https://flow.google.com/project/demo-1' });
+      (globalThis as Record<string, unknown>).innerHeight = 900;
+      (globalThis as Record<string, unknown>).getComputedStyle = (el: { display?: string }) => ({
+        visibility: 'visible',
+        display: el.display ?? 'block',
+      });
+      (globalThis as Record<string, unknown>).document = {
+        querySelectorAll: (selector: string) => (selector === 'a[href]' ? [card] : [btn, card]),
+      };
+
+      const foundTab = findButton(String.raw`^\s*(?:(?:grid_view|folder)\s+)?(?:projects?|dự\s+án)\s*$`, '', null);
+      expect(foundTab).toEqual({ x: 10, y: 10, w: 100, h: 40 });
+
+      const foundCard = findProjectLink(null);
+      expect(foundCard?.href).toBe('https://flow.google.com/project/demo-1');
+    } finally {
+      (globalThis as Record<string, unknown>).document = origDoc;
+      (globalThis as Record<string, unknown>).getComputedStyle = origGcs;
+      (globalThis as Record<string, unknown>).innerHeight = origH;
+    }
+  });
+
+  it('serializes readPageSummary cleanly without external helper references', () => {
+    const origDoc = (globalThis as Record<string, unknown>).document;
+    const origGcs = (globalThis as Record<string, unknown>).getComputedStyle;
+    const origLoc = (globalThis as Record<string, unknown>).location;
+    try {
+      (globalThis as Record<string, unknown>).location = { href: 'https://flow.google.com/' };
+      (globalThis as Record<string, unknown>).getComputedStyle = () => ({ visibility: 'visible', display: 'block' });
+      (globalThis as Record<string, unknown>).document = {
+        querySelectorAll: (sel: string) =>
+          sel.includes('textarea')
+            ? []
+            : [
+                {
+                  getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 40, width: 100, height: 40 }),
+                  getAttribute: (n: string) => (n === 'aria-label' ? 'Dự án mới' : null),
+                  closest: () => null,
+                  textContent: 'Dự án mới',
+                  tagName: 'BUTTON',
+                },
+              ],
+      };
+      const fn = new Function(`return (${readPageSummary.toString()})()`) as () => {
+        href: string;
+        prompt: string | null;
+        controls: string[];
+      };
+      const summary = fn();
+      expect(summary.href).toBe('https://flow.google.com/');
+      expect(summary.controls).toEqual(['BUTTON: Dự án mới']);
+    } finally {
+      (globalThis as Record<string, unknown>).document = origDoc;
+      (globalThis as Record<string, unknown>).getComputedStyle = origGcs;
+      (globalThis as Record<string, unknown>).location = origLoc;
+    }
+  });
+
+  it('ignores Media filters buttons and role="img" icons in findMenuTrigger', () => {
+    const origDoc = (globalThis as Record<string, unknown>).document;
+    const origGcs = (globalThis as Record<string, unknown>).getComputedStyle;
+    const origH = (globalThis as Record<string, unknown>).innerHeight;
+    const origW = (globalThis as Record<string, unknown>).innerWidth;
+    try {
+      const filterBtn = {
+        getBoundingClientRect: () => ({ left: 10, top: 10, right: 90, bottom: 40, width: 80, height: 30 }),
+        getAttribute: (n: string) => (n === 'aria-label' ? 'Images' : n === 'aria-haspopup' ? null : null),
+        closest: (sel: string) => (sel.includes('Media filter') ? {} : null),
+        textContent: 'Images image',
+        disabled: false,
+      };
+      const realTrigger = {
+        getBoundingClientRect: () => ({ left: 400, top: 700, right: 520, bottom: 736, width: 120, height: 36 }),
+        getAttribute: (n: string) => (n === 'aria-haspopup' ? 'listbox' : n === 'aria-label' ? 'Generation mode' : null),
+        closest: () => null,
+        textContent: 'Video',
+        disabled: false,
+      };
+      (globalThis as Record<string, unknown>).innerWidth = 1280;
+      (globalThis as Record<string, unknown>).innerHeight = 800;
+      (globalThis as Record<string, unknown>).getComputedStyle = () => ({ visibility: 'visible', display: 'block' });
+      (globalThis as Record<string, unknown>).document = {
+        querySelectorAll: (sel: string) => {
+          expect(sel).not.toContain('[role="img"]');
+          return [filterBtn, realTrigger];
+        },
+      };
+      const found = findMenuTrigger(String.raw`generation mode|^\s*(?:image|video)\b`, '', { x: 500, y: 720 });
+      expect(found?.label).toBe('Generation mode Video');
+    } finally {
+      (globalThis as Record<string, unknown>).document = origDoc;
+      (globalThis as Record<string, unknown>).getComputedStyle = origGcs;
+      (globalThis as Record<string, unknown>).innerHeight = origH;
+      (globalThis as Record<string, unknown>).innerWidth = origW;
+    }
+  });
+
+  it('finds the approval button only inside a dialog that explains a credit cost', () => {
+    const origDoc = (globalThis as Record<string, unknown>).document;
+    const origGcs = (globalThis as Record<string, unknown>).getComputedStyle;
+    const origH = (globalThis as Record<string, unknown>).innerHeight;
+    try {
+      const dialog = { innerText: 'Generate 1 video, costing 18 credits?', textContent: 'Generate 1 video, costing 18 credits?' };
+      const approve = {
+        getBoundingClientRect: () => ({ left: 20, top: 30, right: 180, bottom: 70, width: 160, height: 40 }),
+        getAttribute: (name: string) => (name === 'aria-label' ? 'Generate' : null),
+        closest: (selector: string) => selector.includes('[role="dialog"]') ? dialog : null,
+        textContent: 'Generate',
+        disabled: false,
+      };
+      const unrelated = { ...approve, closest: () => null };
+      (globalThis as Record<string, unknown>).innerHeight = 900;
+      (globalThis as Record<string, unknown>).getComputedStyle = () => ({ visibility: 'visible', display: 'block' });
+      (globalThis as Record<string, unknown>).document = { body: { innerText: 'Generate 1 video, costing 18 credits?' }, querySelectorAll: () => [approve] };
+      expect(findCreditConfirmation()).toEqual({ x: 20, y: 30, w: 160, h: 40 });
+      (globalThis as Record<string, unknown>).document = { body: { innerText: 'A video is ready.' }, querySelectorAll: () => [unrelated] };
+      expect(findCreditConfirmation()).toBeNull();
+
+      const approveIcon = {
+        ...approve,
+        getAttribute: (name: string) => name === 'aria-label' ? 'Approve' : name === 'title' ? 'Approve' : null,
+        closest: () => null,
+        textContent: 'check',
+      };
+      (globalThis as Record<string, unknown>).document = { body: { innerText: 'Generate 1 video, costing 18 credits?' }, querySelectorAll: () => [approveIcon] };
+      expect(findCreditConfirmation()).toEqual({ x: 20, y: 30, w: 160, h: 40 });
+
+      const shadowDialog = { innerText: 'Generate 1 video, costing 18 credits?', textContent: 'Generate 1 video, costing 18 credits?' };
+      const shadowApprove = {
+        ...approve,
+        getAttribute: () => null,
+        closest: (selector: string) => selector.includes('[role="dialog"]') ? shadowDialog : null,
+        textContent: 'check',
+      };
+      const shadowRoot = {
+        textContent: 'Generate 1 video, costing 18 credits?',
+        querySelectorAll: () => [shadowApprove],
+      };
+      const host = { shadowRoot };
+      (globalThis as Record<string, unknown>).document = {
+        body: { innerText: '' },
+        querySelectorAll: (selector: string) => selector === '*' ? [host] : [],
+      };
+      expect(findCreditConfirmation()).toEqual({ x: 20, y: 30, w: 160, h: 40 });
+    } finally {
+      (globalThis as Record<string, unknown>).document = origDoc;
+      (globalThis as Record<string, unknown>).getComputedStyle = origGcs;
+      (globalThis as Record<string, unknown>).innerHeight = origH;
+    }
   });
 });

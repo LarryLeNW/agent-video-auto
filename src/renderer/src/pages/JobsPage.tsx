@@ -76,7 +76,7 @@ export function JobsPage() {
                 <td className="clip" title={describe(job)}>{describe(job)}</td>
                 <td><JobBadge job={job} /></td>
                 <td style={{ width: 140 }}><Progress value={job.progress} /></td>
-                <td className={`clip ${job.status === 'failed' ? 'red' : 'dim'}`} title={job.error ?? job.message ?? job.outputs.join('\n')}>
+                <td className={`job-message ${job.error?.includes('\n') || job.message?.includes('\n') ? 'multiline' : 'clip'} ${job.status === 'failed' ? 'red' : 'dim'}`} title={job.error ?? job.message ?? job.outputs.join('\n')}>
                   {job.status === 'done' ? job.outputs.join(', ') : (job.error ?? job.message)}
                 </td>
                 <td>{job.attempts}/{job.maxAttempts}</td>

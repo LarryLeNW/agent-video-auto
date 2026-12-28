@@ -1,6 +1,7 @@
 import { BrowserWindow, session, shell, type Session } from 'electron';
-import type { FlowLoginStatus } from '../../shared/types';
+import type { BrowserPageMode, FlowLoginStatus } from '../../shared/types';
 import { AppError } from '../errors';
+import { prepareBrowserPage, revealBrowserPage } from './browser-page-visibility';
 import { cookieSetDetails, hasSignInCookies, parseCookieExport } from '../flow/cookies';
 import type { FlowTab } from '../flow/driver';
 import { NetworkWatch, type Cdp } from '../flow/network-watch';
@@ -9,6 +10,7 @@ import {
   FLOW_URL,
   GOOGLE_SIGNIN_COOKIES,
   flowPartition,
+  isAllowedFlowNavigation,
   isGoogleUrl,
   parseAccountLabel,
   type FlowIdentity,
@@ -46,6 +48,7 @@ export interface AttachedFlowTab {
 }
 
 export interface FlowWindowsDeps {
+  browserPageMode(): BrowserPageMode;
   /** A window opened, loaded a Flow page or closed: sign-in state may have changed. */
   onChange(): void;
   /** Last Google account seen in the account's window (kept so it shows without opening Flow). */
@@ -113,16 +116,19 @@ export class FlowWindows {
   async tab(account: FlowAccountRef): Promise<AttachedFlowTab> {
     const known = this.tabs.get(account.id);
     const current = this.windows.get(account.id);
-    if (known && current && !current.isDestroyed()) return known;
+    if (known && current && !current.isDestroyed()) {
+      prepareBrowserPage(current, this.deps.browserPageMode());
+      return known;
+    }
 
     let win = current && !current.isDestroyed() ? current : null;
     const fresh = !win;
     if (!win) {
       win = this.create(account);
-      win.showInactive();
+      prepareBrowserPage(win, this.deps.browserPageMode());
       // A window that never loaded a page has no renderer yet, and DevTools commands to it never answer.
       await load(win, 'about:blank');
-    }
+    } else prepareBrowserPage(win, this.deps.browserPageMode());
     const wc = win.webContents;
     const dbg = wc.debugger;
     try {
@@ -152,12 +158,7 @@ export class FlowWindows {
         watch,
         url: () => wc.getURL(),
         load: (url) => load(target, url),
-        reveal: () => {
-          if (target.isMinimized()) target.restore();
-          target.show();
-          target.focus();
-          target.flashFrame(true);
-        },
+        reveal: () => revealBrowserPage(target, this.deps.browserPageMode()),
       },
     };
     const forget = () => {
@@ -309,7 +310,7 @@ export class FlowWindows {
       return { action: 'deny' };
     });
     win.webContents.on('will-navigate', (event, url) => {
-      if (isGoogleUrl(url)) return;
+      if (isAllowedFlowNavigation(url)) return;
       event.preventDefault();
       openOutside(url);
     });

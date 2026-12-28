@@ -56,3 +56,8 @@ export function isGoogleUrl(url: string): boolean {
     return false;
   }
 }
+
+/** The automation window starts on about:blank before attaching CDP and loading Google Flow. */
+export function isAllowedFlowNavigation(url: string): boolean {
+  return url === 'about:blank' || isGoogleUrl(url);
+}

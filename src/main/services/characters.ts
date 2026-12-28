@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFile, mkdir } from 'node:fs/promises';
+import { extname, join } from 'node:path';
 import type { Character, GenerateOptions, Job, Settings } from '../../shared/types';
 import type { CharactersRepo, LibraryRepo } from '../db/repositories';
+import { AppError } from '../errors';
 import type { JobEngine } from '../jobs/engine';
 import { extractCharacters } from '../scripts/outline';
 import { renderTemplate } from '../scripts/templates';
@@ -49,6 +51,21 @@ export class CharacterService {
       this.repo.setJob(id, job.id);
       return job;
     });
+  }
+
+  async importImage(id: number, sourcePath: string): Promise<Character> {
+    const character = this.repo.get(id);
+    if (!character) throw new Error(`Nhân vật ${id} không tồn tại`);
+    const ext = extname(sourcePath).toLowerCase();
+    if (!['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) {
+      throw new AppError('bad_request', 'Ảnh cần có định dạng PNG, JPG, WEBP hoặc GIF');
+    }
+    const dir = join(this.settings().outputDir, 'characters', 'imported');
+    await mkdir(dir, { recursive: true });
+    const file = join(dir, `${safeFileName(character.handle.slice(1))}_${Date.now()}${ext}`);
+    await copyFile(sourcePath, file);
+    this.repo.setImage(id, file);
+    return this.repo.get(id)!;
   }
 
   /** Asks the text AI (Claude/OpenAI/OpenRouter) to write characters from a story; they are added when done. */

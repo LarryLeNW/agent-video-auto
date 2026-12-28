@@ -64,6 +64,15 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v.leng
  * `{ url, cookies }` wrapper). Keeps only well-formed Google cookies. Throws only when the text is not that shape.
  */
 export function parseCookieExport(raw: string): FlowCookie[] {
+  return parseCookieExportForDomains(raw, isGoogleCookieDomain, 'Google');
+}
+
+/** Reads the common browser-export formats while allowing the caller to restrict which site cookies are imported. */
+export function parseCookieExportForDomains(
+  raw: string,
+  isAllowedDomain: (domain: string) => boolean,
+  serviceLabel: string,
+): FlowCookie[] {
   let data: unknown;
   try {
     data = JSON.parse(raw.replace(/^\uFEFF/, ''));
@@ -83,7 +92,7 @@ export function parseCookieExport(raw: string): FlowCookie[] {
     const e = entry as Record<string, unknown>;
     const name = str(e.name);
     const domain = str(e.domain);
-    if (!name || typeof e.value !== 'string' || !domain || !isGoogleCookieDomain(domain)) continue;
+    if (!name || typeof e.value !== 'string' || !domain || !isAllowedDomain(domain)) continue;
     const expiration = typeof e.expirationDate === 'number' && Number.isFinite(e.expirationDate) ? e.expirationDate : undefined;
     cookies.push({
       name,
@@ -97,7 +106,7 @@ export function parseCookieExport(raw: string): FlowCookie[] {
       ...(e.session !== true && expiration !== undefined && { expirationDate: expiration }),
     });
   }
-  if (cookies.length === 0) throw new Error('Không thấy cookie Google nào trong file');
+  if (cookies.length === 0) throw new Error(`Không thấy cookie ${serviceLabel} nào trong file`);
   return cookies;
 }
 
