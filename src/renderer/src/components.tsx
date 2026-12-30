@@ -103,7 +103,12 @@ export function pickProvider(providers: ProviderInfo[], media: MediaKind, id: st
 }
 
 /** Text cell: double-click to edit, Ctrl+Enter or leaving the field saves, Esc cancels. */
-export function EditableText(props: { value: string; onCommit(value: string): void; placeholder?: string }) {
+export function EditableText(props: {
+  value: string;
+  onCommit(value: string): void;
+  placeholder?: string;
+  renderValue?: (value: string) => ReactNode;
+}) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(props.value);
   const cancelled = useRef(false);
@@ -122,7 +127,7 @@ export function EditableText(props: { value: string; onCommit(value: string): vo
           setEditing(true);
         }}
       >
-        {props.value || <span className="dim">{props.placeholder ?? '—'}</span>}
+        {props.value ? props.renderValue?.(props.value) ?? props.value : <span className="dim">{props.placeholder ?? '—'}</span>}
       </div>
     );
   }

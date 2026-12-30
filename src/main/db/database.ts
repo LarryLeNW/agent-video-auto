@@ -124,6 +124,10 @@ export const MIGRATIONS: string[] = [
   `
   ALTER TABLE flow_items ADD COLUMN action TEXT NOT NULL DEFAULT '';
   `,
+  // v4: explicit character image review state, independent from generation jobs.
+  `
+  ALTER TABLE characters ADD COLUMN approved INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export function openDatabase(file: string): Db {

@@ -116,6 +116,7 @@ export interface Character {
   /** Custom image prompt; empty = built from description. */
   prompt: string;
   imagePath: string | null;
+  approved: boolean;
   voice: string | null;
   jobId: number | null;
   createdAt: number;

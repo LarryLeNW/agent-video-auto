@@ -69,6 +69,7 @@ interface CharacterRow {
   description: string;
   prompt: string;
   image_path: string | null;
+  approved: number;
   voice: string | null;
   job_id: number | null;
   created_at: number;
@@ -80,6 +81,7 @@ const toCharacter = (r: CharacterRow): Character => ({
   description: r.description,
   prompt: r.prompt,
   imagePath: r.image_path,
+  approved: r.approved !== 0,
   voice: r.voice,
   jobId: r.job_id,
   createdAt: r.created_at,
@@ -136,6 +138,11 @@ export class CharactersRepo {
 
   setImage(id: number, path: string): void {
     updateColumns(this.db, 'characters', id, { image_path: path });
+  }
+
+  setApproved(id: number, approved: boolean): Character {
+    updateColumns(this.db, 'characters', id, { approved: approved ? 1 : 0 });
+    return mustExist(this.get(id), 'Nhân vật');
   }
 
   remove(ids: number[]): void {

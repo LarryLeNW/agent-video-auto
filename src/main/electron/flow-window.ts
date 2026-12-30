@@ -4,7 +4,7 @@ import { AppError } from '../errors';
 import { prepareBrowserPage, revealBrowserPage } from './browser-page-visibility';
 import { cookieSetDetails, hasSignInCookies, parseCookieExport } from '../flow/cookies';
 import type { FlowTab } from '../flow/driver';
-import { NetworkWatch, type Cdp } from '../flow/network-watch';
+import { isFlowMediaAssetUrl, NetworkWatch, type Cdp } from '../flow/network-watch';
 import {
   FLOW_HOST,
   FLOW_URL,
@@ -148,7 +148,7 @@ export class FlowWindows {
         return () => listeners.delete(listener);
       },
     };
-    await cdp.send('Network.enable', { maxResourceBufferSize: 64 * 2 ** 20, maxTotalBufferSize: 256 * 2 ** 20 });
+    await cdp.send('Network.enable', { maxResourceBufferSize: 16 * 2 ** 20, maxTotalBufferSize: 64 * 2 ** 20 });
     const watch = new NetworkWatch(cdp);
     const target = win;
     const attached: AttachedFlowTab = {
@@ -304,7 +304,14 @@ export class FlowWindows {
     };
     win.webContents.setWindowOpenHandler(({ url }) => {
       if (isGoogleUrl(url)) {
-        return { action: 'allow', overrideBrowserWindowOptions: { autoHideMenuBar: true, webPreferences: webPreferences(partition) } };
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            autoHideMenuBar: true,
+            show: !isFlowMediaAssetUrl(url),
+            webPreferences: webPreferences(partition),
+          },
+        };
       }
       openOutside(url);
       return { action: 'deny' };

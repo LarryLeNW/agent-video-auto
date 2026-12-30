@@ -69,6 +69,7 @@ export function registerIpc(
     'characters:list': () => repos.characters.list(),
     'characters:create': (input) => mutate('characters', repos.characters.create(input)),
     'characters:update': (id, patch) => mutate('characters', repos.characters.update(id, patch)),
+    'characters:setApproved': (id, approved) => mutate('characters', repos.characters.setApproved(id, approved)),
     'characters:importImage': async (id) => {
       const picked = await showOpen({
         title: 'Chọn ảnh nhân vật',

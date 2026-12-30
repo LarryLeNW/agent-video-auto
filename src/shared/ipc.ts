@@ -37,6 +37,7 @@ export interface ApiHandlers {
   'characters:list'(): Character[];
   'characters:create'(input: CharacterInput): Character;
   'characters:update'(id: number, patch: Partial<CharacterInput>): Character;
+  'characters:setApproved'(id: number, approved: boolean): Character;
   'characters:importImage'(id: number): Character | null;
   'characters:remove'(ids: number[]): void;
   'characters:generate'(ids: number[], opts: GenerateOptions): Job[];
@@ -111,6 +112,7 @@ const channelMap = {
   'characters:list': true,
   'characters:create': true,
   'characters:update': true,
+  'characters:setApproved': true,
   'characters:importImage': true,
   'characters:remove': true,
   'characters:generate': true,

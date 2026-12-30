@@ -11,6 +11,7 @@ const CONTENT_KEYS: Record<LibraryKind, string[]> = {
   mood: ['prompt', 'content', 'value', 'text'],
 };
 const LIST_KEYS = ['items', 'prompts', 'styles', 'moods', 'scripts', 'data'];
+const SCRIPT_LIST_KEYS = ['scenes', 'shots', 'steps', 'scene', 'shot', 'segments', 'items'];
 
 const plain = (s: string) =>
   s
@@ -44,10 +45,36 @@ export function parseImport(kind: LibraryKind, fileName: string, raw: string): L
   try {
     data = JSON.parse(text);
   } catch {
-    return text.trim() ? [finish(kind, { kind, name: fallbackName, content: text.trim() })] : [];
+    // Also accept comma-separated complete script objects without outer [] in .txt files.
+    if (kind === 'script') {
+      try {
+        data = JSON.parse(`[${text}]`);
+      } catch {
+        return text.trim() ? [finish(kind, { kind, name: fallbackName, content: text.trim() })] : [];
+      }
+    } else {
+      return text.trim() ? [finish(kind, { kind, name: fallbackName, content: text.trim() })] : [];
+    }
   }
 
   let list: unknown = Array.isArray(data) ? data : isObject(data) ? pick(data, LIST_KEYS) : undefined;
+  if (
+    kind === 'script' &&
+    Array.isArray(list) &&
+    list.length > 0 &&
+    list.every((entry) => isObject(entry) && Array.isArray(pick(entry, SCRIPT_LIST_KEYS)))
+  ) {
+    return list.map((entry, index) => {
+      const title = asText(pick(entry as Record<string, unknown>, NAME_KEYS));
+      return {
+        kind,
+        name: title || `${fallbackName}-${index + 1}`,
+        category: '',
+        content: JSON.stringify(entry, null, 2),
+      };
+    });
+  }
+
   if (!Array.isArray(list)) {
     // One object: a whole script, or a single item.
     if (kind === 'script' || !isObject(data)) {
@@ -68,6 +95,10 @@ export function parseImport(kind: LibraryKind, fileName: string, raw: string): L
   return items;
 }
 
+/*
+ * Keep the generic list importer below for library wrappers such as
+ * [{ "Name": "...", "Content": "..." }].
+ */
 function finish(kind: LibraryKind, item: LibraryInput): LibraryInput {
   if (kind === 'prompt') return { ...item, category: guessPromptType(item.category ?? '', item.name) };
   if (kind === 'script') return { ...item, category: '' };

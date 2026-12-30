@@ -199,33 +199,33 @@ async function chooseOption(
     }
     await clickBox(tab.cdp, trigger);
     const triggerCenter = { x: trigger.x + trigger.w / 2, y: trigger.y + trigger.h / 2 };
-    let controlsSnapshot = "";
     option = await waitFor(
       async () => {
         const found = (await evaluate(tab.cdp, findMenuOption, pattern)) ??
           (await evaluate(tab.cdp, findVisibleChoice, pattern, triggerCenter, trigger)) ??
           (await evaluate(tab.cdp, findTextChoice, pattern, triggerCenter, trigger));
-        if (found) return found;
-        controlsSnapshot = (await evaluate(tab.cdp, readNearbyControls, triggerCenter)).join(" | ");
-        return null;
+        return found ?? null;
       },
       8_000,
       signal,
-      () => new AppError("unknown", `Flow did not open ${description} after clicking ${trigger.label}; controls now: ${controlsSnapshot}`),
+      async () => {
+        const controls = (await evaluate(tab.cdp, readNearbyControls, triggerCenter).catch(() => [])).join(" | ");
+        return new AppError("unknown", `Flow did not open ${description} after clicking ${trigger.label}; controls now: ${controls}`);
+      },
     );
   }
   await clickBox(tab.cdp, option);
   await sleep(250, signal);
 }
 
-async function waitFor<T>(check: () => Promise<T | null>, timeoutMs: number, signal: AbortSignal, onTimeout: () => Error): Promise<T> {
+async function waitFor<T>(check: () => Promise<T | null>, timeoutMs: number, signal: AbortSignal, onTimeout: () => Error | Promise<Error>): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     signal.throwIfAborted();
     const value = await check();
     if (value) return value;
-    if (Date.now() >= deadline) throw onTimeout();
-    await sleep(300, signal);
+    if (Date.now() >= deadline) throw await onTimeout();
+    await sleep(500, signal);
   }
 }
 
@@ -277,6 +277,8 @@ async function uploadImages(
   };
   const waitForPicker = async (timeoutMs: number): Promise<'chooser' | 'dom' | 'pierced'> => {
     let clickedModalUpload = false;
+    let lastPiercedCheckAt = 0;
+    let piercedInputFound = false;
     return waitFor(
       async () => {
         if (chooserState.current?.backendNodeId) return 'chooser';
@@ -285,7 +287,11 @@ async function uploadImages(
           inputs = found;
           return 'dom';
         }
-        if ((await findPiercedFileInput()) !== null) return 'pierced';
+        if (!lastPiercedCheckAt || Date.now() - lastPiercedCheckAt >= 1_200) {
+          lastPiercedCheckAt = Date.now();
+          piercedInputFound = (await findPiercedFileInput()) !== null;
+        }
+        if (piercedInputFound) return 'pierced';
         if (!clickedModalUpload) {
           const modalBtn = await evaluate(
             tab.cdp,
@@ -377,7 +383,6 @@ async function uploadImages(
       } else {
         const addCenter = add ? { x: add.x + add.w / 2, y: add.y + add.h / 2 } : (near ?? { x: 0, y: 0 });
         const addBox = add ?? { x: -10_000, y: -10_000, w: 0, h: 0 };
-        let uploadControls = '';
         const upload = await waitFor(
           async () => {
             const specific = String.raw`upload media|upload image|upload file`;
@@ -392,12 +397,14 @@ async function uploadImages(
               (nearComposer(visible) ? visible : null) ??
               (nearComposer(text) ? text : null) ??
               (await evaluate(tab.cdp, findMenuOption, generic));
-            if (!found) uploadControls = (await evaluate(tab.cdp, readNearbyControls, addCenter)).join(' | ');
             return found;
           },
           5_000,
           signal,
-          () => new AppError('unknown', `Flow did not open the reference image upload menu; controls now: ${uploadControls || '(none)'}`),
+          async () => {
+            const controls = (await evaluate(tab.cdp, readNearbyControls, addCenter).catch(() => [])).join(' | ');
+            return new AppError('unknown', `Flow did not open the reference image upload menu; controls now: ${controls || '(none)'}`);
+          },
         );
         await clickBox(tab.cdp, upload);
         source = await waitForPicker(6_000);

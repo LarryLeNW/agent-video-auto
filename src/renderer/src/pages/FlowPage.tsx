@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { ActionVideoRoute, AspectRatio, FlowItem, FlowItemPatch, Job, Settings } from '../../../shared/types';
+import type { ActionVideoRoute, AspectRatio, Character, FlowItem, FlowItemPatch, Job, Settings } from '../../../shared/types';
 import { invoke, mediaUrl, useAction, useData, useJobs, usePersistentState } from '../api';
 import {
-  DEFAULT_UPSCALE,
   EditableText,
   Field,
   JobBadge,
@@ -10,7 +9,6 @@ import {
   NumberInput,
   Progress,
   ProviderSelect,
-  Thumb,
   isActive,
   pickProvider,
   useSelection,
@@ -39,6 +37,7 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
     ['flow'],
   );
   const { data: providers = [] } = useData(() => invoke('providers:list'), []);
+  const { data: characters = [] } = useData(() => invoke('characters:list'), [], ['characters']);
   const { data: settings } = useData(() => invoke('settings:get'), [], ['settings']);
   const jobs = useJobs();
   const act = useAction();
@@ -48,21 +47,17 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
   const [projectNameDraft, setProjectNameDraft] = useState(project);
   const [pickScriptId, setPickScriptId] = useState<string>('');
   const [actionRoutes, setActionRoutes] = usePersistentState<Record<string, ActionVideoRoute>>('flow.actionRoutes', {});
-  const [viewerImage, setViewerImage] = useState<{ title: string; path: string } | null>(null);
   const [viewerVideo, setViewerVideo] = useState<{ title: string; path: string } | null>(null);
 
   useEffect(() => setProjectNameDraft(project), [project]);
   useEffect(() => {
-    if (!viewerImage && !viewerVideo) return;
+    if (!viewerVideo) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setViewerImage(null);
-        setViewerVideo(null);
-      }
+      if (e.key === 'Escape') setViewerVideo(null);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [viewerImage, viewerVideo]);
+  }, [viewerVideo]);
 
   const actionValues = useMemo(
     () => [...new Set(items.map((i) => i.action.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b)),
@@ -92,12 +87,10 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
     videoModel: '',
     videoQuality: '',
     imageToVideo: false,
-    upscale: false,
     sequentialImages: false,
     sequentialVideos: false,
     withVoices: true,
   });
-  const [upscaleOpts] = usePersistentState('upscale.options', DEFAULT_UPSCALE);
   const set = (patch: Partial<typeof opts>) => setOpts({ ...opts, ...patch });
   const updateSettings = (patch: Partial<Settings>) => act(() => invoke('settings:update', patch));
 
@@ -109,6 +102,10 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
   const videoProviderId = pickProvider(providers, 'video', opts.videoProvider);
   const imageProvider = providers.find((p) => p.id === imageProviderId);
   const videoProvider = providers.find((p) => p.id === videoProviderId);
+  const characterByHandle = useMemo(
+    () => new Map(characters.map((character: Character) => [character.handle.toUpperCase(), character])),
+    [characters],
+  );
 
   // No selection = act on every currently visible row.
   const targets = sel.selected.length ? sel.selected : shown.map((i) => i.id);
@@ -137,7 +134,7 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
           model: opts.videoModel || undefined,
           quality: opts.videoQuality || undefined,
           imageToVideo: opts.imageToVideo,
-          upscale: opts.upscale ? upscaleOpts : null,
+          upscale: null,
           sequential: opts.sequentialVideos,
           withVoices: opts.withVoices,
         }),
@@ -168,7 +165,7 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
               model: group.model,
               quality: group.quality,
               imageToVideo: opts.imageToVideo,
-              upscale: opts.upscale ? upscaleOpts : null,
+              upscale: null,
               sequential: opts.sequentialVideos,
               withVoices: opts.withVoices,
             }),
@@ -250,7 +247,18 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
 
   return (
     <div className="page sidebar-layout">
-      <aside className="panel sidebar">
+      <aside className="panel sidebar flow-sidebar">
+        <div className="flow-run-panel">
+          <div className="flow-run-heading">
+            <div>
+              <span className="flow-sidebar-kicker">Điều khiển</span>
+              <h2>Chạy Flow</h2>
+            </div>
+            <span className="flow-target-count">{targets.length} dòng</span>
+          </div>
+          <p className="flow-run-note">
+            {sel.selected.length ? `Đã chọn ${sel.selected.length} dòng` : `Áp dụng cho ${shown.length} dòng đang hiển thị`}
+          </p>
         <div className="button-grid">
           <button className="success" disabled={!targets.length} onClick={() => void generateImages()}>
             Tạo ảnh ({targets.length})
@@ -278,7 +286,9 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
             Xoá đã chọn ({sel.selected.length})
           </button>
         )}
+        </div>
 
+        <section className="flow-sidebar-section">
         <h3>Dự án</h3>
         <select value={project} onChange={(e) => onProjectChange(e.target.value)}>
           {projects.length === 0 && <option value="">(chưa có — nhập từ kịch bản bên dưới)</option>}
@@ -327,11 +337,13 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
           <div className="stats">
             <span>Ảnh: {done((i) => i.imagePath)}/{items.length}</span>
             <span>Video: {done((i) => i.videoPath)}/{items.length}</span>
-            <span>Upscale: {done((i) => i.upscaledPath)}/{items.length}</span>
           </div>
         )}
+        </section>
 
-        <h3>Cài đặt chung</h3>
+        <details className="flow-sidebar-accordion" open>
+          <summary>Cài đặt chung</summary>
+          <div className="flow-sidebar-accordion-content">
         <Field label="Tỉ lệ">
           <select value={opts.aspectRatio} onChange={(e) => set({ aspectRatio: e.target.value as AspectRatio })}>
             <option value="16:9">Ngang (16:9)</option>
@@ -354,8 +366,12 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
             </Field>
           </>
         )}
+          </div>
+        </details>
 
-        <h3>Ảnh</h3>
+        <details className="flow-sidebar-accordion flow-hidden-settings">
+          <summary>Ảnh</summary>
+          <div className="flow-sidebar-accordion-content">
         <Field label="Provider ảnh">
           <ProviderSelect providers={providers} media="image" value={imageProviderId} onChange={(imageProvider) => set({ imageProvider })} />
         </Field>
@@ -366,8 +382,12 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
           <input type="checkbox" checked={opts.sequentialImages} onChange={(e) => set({ sequentialImages: e.target.checked })} />
           Tạo ảnh nối tiếp (ảnh dòng trước làm tham chiếu)
         </label>
+          </div>
+        </details>
 
-        <h3>Video</h3>
+        <details className="flow-sidebar-accordion flow-hidden-settings" open>
+          <summary>Video</summary>
+          <div className="flow-sidebar-accordion-content">
         <Field label="Provider video">
           <ProviderSelect providers={providers} media="video" value={videoProviderId} onChange={(videoProvider) => set({ videoProvider, videoQuality: '' })} />
         </Field>
@@ -427,26 +447,14 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
             <p className="hint">Nút Action xếp job riêng theo provider và model của từng nhãn Action.</p>
           </details>
         )}
-        <label className="inline">
-          <input type="checkbox" checked={opts.imageToVideo} onChange={(e) => set({ imageToVideo: e.target.checked })} />
-          Image to Video (dùng ảnh dòng làm frame đầu)
-        </label>
-        <label className="inline">
-          <input type="checkbox" checked={opts.sequentialVideos} onChange={(e) => set({ sequentialVideos: e.target.checked })} />
-          Tạo video nối tiếp (cần ffmpeg)
-        </label>
-        <label className="inline">
-          <input type="checkbox" checked={opts.withVoices} onChange={(e) => set({ withVoices: e.target.checked })} />
-          Thêm giọng nhân vật vào prompt video
-        </label>
-        <label className="inline">
-          <input type="checkbox" checked={opts.upscale} onChange={(e) => set({ upscale: e.target.checked })} />
-          Upscale video sau khi tạo ({upscaleOpts.targetHeight}p)
-        </label>
+          </div>
+        </details>
 
-        <button className="success" disabled={!items.length} onClick={() => void loadMedia()}>
-          Load video + ảnh từ thư mục
-        </button>
+        <section className="flow-sidebar-section flow-sidebar-tools">
+          <button className="success" disabled={!items.length} onClick={() => void loadMedia()}>
+            Load video + ảnh từ thư mục
+          </button>
+        </section>
       </aside>
 
       <div className="column">
@@ -481,31 +489,23 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
                   <input type="checkbox" checked={sel.allChecked} onChange={sel.toggleAll} />
                 </th>
                 <th>STT</th>
-                <th>Prompt ảnh</th>
                 <th>Prompt video</th>
                 <th>Giây</th>
                 <th>Action</th>
                 <th>Nhân vật</th>
-                <th>Kết quả ảnh</th>
                 <th>Trạng thái tạo video</th>
                 <th>Kết quả video</th>
-                <th>Upscale</th>
               </tr>
             </thead>
             <tbody>
               {shown.map((it) => {
-                const imgJob = jobOf(it.imageJobId);
                 const vidJob = jobOf(it.videoJobId);
-                const upJob = jobOf(it.upscaleJobId);
                 return (
                   <tr key={it.id} className={sel.has(it.id) ? 'selected' : ''} onClick={() => sel.toggle(it.id)}>
                     <td className="check">
                       <input type="checkbox" checked={sel.has(it.id)} readOnly />
                     </td>
                     <td>{it.idx}</td>
-                    <td>
-                      <EditableText value={it.imagePrompt} onCommit={(imagePrompt) => void update(it.id, { imagePrompt })} />
-                    </td>
                     <td>
                       <EditableText value={it.videoPrompt} onCommit={(videoPrompt) => void update(it.id, { videoPrompt })} />
                     </td>
@@ -523,23 +523,30 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
                       <EditableText
                         value={it.characters.join(' ')}
                         onCommit={(text) => void update(it.id, { characters: parseHandles(text) })}
+                        renderValue={() =>
+                          it.characters.map((handle, index) => {
+                            const character = characterByHandle.get(handle.toUpperCase());
+                            const warning = !character || !character.approved;
+                            return (
+                              <span key={`${handle}-${index}`}>
+                                {index > 0 ? ' ' : ''}
+                                <span
+                                  className={warning ? 'flow-character-warning' : undefined}
+                                  title={
+                                    !character
+                                      ? 'Chưa có trong màn Nhân vật'
+                                      : !character.approved
+                                        ? 'Nhân vật chưa được duyệt'
+                                        : undefined
+                                  }
+                                >
+                                  {handle}
+                                </span>
+                              </span>
+                            );
+                          })
+                        }
                       />
-                    </td>
-                    <td onClick={(e) => e.stopPropagation()}>
-                      <div className="flow-media-cell">
-                        {it.imagePath ? (
-                          <button
-                            className="thumb-open"
-                            title="Bấm để xem ảnh lớn"
-                            onClick={() => setViewerImage({ title: `Cảnh ${it.idx} · Ảnh`, path: it.imagePath! })}
-                          >
-                            <Thumb path={it.imagePath} />
-                          </button>
-                        ) : (
-                          <Thumb path={null} />
-                        )}
-                        {imgJob && <JobBadge job={imgJob} />}
-                      </div>
                     </td>
                     <td style={{ minWidth: 165 }}>
                       <JobBadge job={vidJob} />
@@ -570,20 +577,6 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
                         <div className="video-placeholder dim small">—</div>
                       )}
                     </td>
-                    <td onClick={(e) => e.stopPropagation()} title={it.upscaledPath ?? ''}>
-                      <div className="flow-media-cell">
-                        {it.upscaledPath && (
-                          <button
-                            className="video-preview-btn small"
-                            title={`Phát ${fileName(it.upscaledPath)}`}
-                            onClick={() => setViewerVideo({ title: `Cảnh ${it.idx} · Upscale`, path: it.upscaledPath! })}
-                          >
-                            ▶
-                          </button>
-                        )}
-                        {upJob && <JobBadge job={upJob} />}
-                      </div>
-                    </td>
                   </tr>
                 );
               })}
@@ -598,21 +591,6 @@ export function FlowPage({ project, onProjectChange }: { project: string; onProj
           )}
         </div>
       </div>
-
-      {viewerImage && (
-        <div className="image-viewer-backdrop" onClick={() => setViewerImage(null)}>
-          <div className="image-viewer" onClick={(e) => e.stopPropagation()}>
-            <div className="image-viewer-head">
-              <h2>{viewerImage.title}</h2>
-              <button className="small" onClick={() => setViewerImage(null)}>Đóng</button>
-            </div>
-            <div className="image-viewer-stage">
-              <img src={mediaUrl(viewerImage.path)} alt={viewerImage.title} />
-            </div>
-            <div className="dim small">{viewerImage.path}</div>
-          </div>
-        </div>
-      )}
 
       {viewerVideo && (
         <div className="image-viewer-backdrop" onClick={() => setViewerVideo(null)}>

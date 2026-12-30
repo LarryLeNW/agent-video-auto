@@ -12,6 +12,7 @@ import type {
   VideoOptions,
 } from '../../shared/types';
 import type { CharactersRepo, FlowRepo, LibraryRepo } from '../db/repositories';
+import { extractHandles, normalizeHandle } from '../flow/handles';
 import { parseScript } from '../flow/script-parser';
 import type { JobEngine } from '../jobs/engine';
 import { upscaleOutputPath } from '../media/scan';
@@ -160,12 +161,17 @@ export class FlowService {
   }
 
   private enqueueImage(item: FlowItem, opts: ImageOptions, remaining: number[], previousImage: string | null): Job {
-    const refs = this.characterImages(item.characters);
+    const refs = this.characterImages(item.imagePrompt, item.characters, opts.providerId);
     if (previousImage) refs.push(previousImage);
     const job = this.engine.enqueue({
       spec: {
         kind: 'generate',
-        input: { ...this.baseInput(item, opts, 'images'), media: 'image', prompt: item.imagePrompt, referenceImages: refs },
+        input: {
+          ...this.baseInput(item, opts, 'images'),
+          media: 'image',
+          prompt: this.promptForProvider(item.imagePrompt, opts.providerId),
+          referenceImages: refs,
+        },
       },
       target: { type: 'flow-image', id: item.id, ...(remaining.length > 0 && { chain: { remaining, opts } }) },
     });
@@ -175,6 +181,8 @@ export class FlowService {
 
   private enqueueVideo(item: FlowItem, opts: VideoOptions, remaining: number[], previousVideo: string | null): Job {
     const route = opts.actionRoutes?.[item.action.trim().toLowerCase()];
+    const providerId = route?.providerId ?? opts.providerId;
+    const sourcePrompt = opts.withVoices ? this.withVoices(item) : item.videoPrompt;
     const job = this.engine.enqueue({
       spec: {
         kind: 'generate',
@@ -186,9 +194,9 @@ export class FlowService {
             quality: route.quality || undefined,
           }),
           media: 'video',
-          prompt: opts.withVoices ? this.withVoices(item) : item.videoPrompt,
+          prompt: this.promptForProvider(sourcePrompt, providerId),
           durationSec: item.durationSec,
-          referenceImages: this.characterImages(item.characters),
+          referenceImages: this.characterImages(item.videoPrompt, item.characters, providerId),
           ...(!previousVideo && opts.imageToVideo && item.imagePath && { startFrameImage: item.imagePath }),
           ...(previousVideo && { startFrameFromVideo: previousVideo }),
         },
@@ -232,7 +240,7 @@ export class FlowService {
 
   private withVoices(item: FlowItem): string {
     const voices = this.characters
-      .getByHandles(item.characters)
+      .getByHandles(this.handlesIn(item.videoPrompt, item.characters))
       .filter((c) => c.voice?.trim())
       .map((c): [string, string] => [c.handle, c.voice!.trim()]);
     return addVoices(item.videoPrompt, voices);
@@ -258,10 +266,34 @@ export class FlowService {
     };
   }
 
-  private characterImages(handles: string[]): string[] {
-    return this.characters
-      .getByHandles(handles)
-      .map((c) => c.imagePath)
-      .filter((p): p is string => !!p);
+  private characterImages(prompt: string, explicitHandles: string[], providerId: string): string[] {
+    const handles = this.handlesIn(prompt, explicitHandles);
+    const byHandle = new Map(this.characters.getByHandles(handles).map((character) => [character.handle, character]));
+    const missing = providerId === 'flow-image' || providerId === 'flow-video'
+      ? handles.filter((handle) => !byHandle.get(handle)?.imagePath)
+      : [];
+    if (missing.length > 0) {
+      throw new Error(`Chưa có file ảnh cho nhân vật ${missing.join(', ')}. Hãy tạo hoặc nhập ảnh trong trang Nhân vật.`);
+    }
+    return [...new Set(handles
+      .map((handle) => byHandle.get(handle)?.imagePath)
+      .filter((path): path is string => !!path))];
+  }
+
+  private handlesIn(prompt: string, explicitHandles: string[]): string[] {
+    const handles = new Set<string>();
+    for (const raw of [...explicitHandles, ...extractHandles(prompt)]) {
+      try {
+        handles.add(normalizeHandle(raw));
+      } catch {
+        // Ignore malformed legacy character labels; only valid @HANDLE tags can match a character record.
+      }
+    }
+    return [...handles];
+  }
+
+  private promptForProvider(prompt: string, providerId: string): string {
+    if (providerId !== 'flow-image' && providerId !== 'flow-video') return prompt;
+    return prompt.replace(/@[A-Za-z0-9_]+/g, (handle) => handle.slice(1));
   }
 }

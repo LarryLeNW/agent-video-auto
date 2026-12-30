@@ -65,8 +65,9 @@ export class NetworkWatch {
   }
 
   /** From now on, what arrives is a candidate result. Results of the previous generation count as old. */
-  arm(): void {
+  arm(existingMediaKeys: Iterable<string> = []): void {
     this.retire();
+    for (const key of existingMediaKeys) this.oldMedia.add(key.split('?')[0]);
     this.observed.clear();
     this.recent.length = 0;
     this.armedAt = Date.now();
@@ -123,19 +124,21 @@ export class NetworkWatch {
       case 'Network.requestWillBeSent': {
         const req = params.request as { url: string; method: string; postData?: string } | undefined;
         if (!req) return;
+        const apiRequest = isFlowApiUrl(req.url);
+        const mediaRequest = req.method === 'GET' && isFlowMediaAssetUrl(req.url);
+        if (!apiRequest && !mediaRequest) return;
         if (this.armed) {
           try {
             const url = new URL(req.url);
             const label = `${req.method} ${url.host}${url.pathname}`;
             this.observed.set(id, label);
-            this.note(req.method === 'POST' ? `${label} ${requestShape(req.postData)}` : label);
+            this.note(req.method === 'POST' && apiRequest ? `${label} ${requestShape(req.postData)}` : label);
           } catch {
             // Ignore malformed DevTools URLs in diagnostics.
           }
         }
-        if (!isFlowApiUrl(req.url) && !(req.method === 'GET' && isFlowMediaAssetUrl(req.url))) return;
         this.requests.set(id, { url: req.url, method: req.method, armed: this.armed });
-        if (this.armed && req.method === 'POST') this.posts++;
+        if (this.armed && apiRequest && req.method === 'POST') this.posts++;
         return;
       }
       case 'Network.responseReceived': {
@@ -291,34 +294,7 @@ function jsonShape(value: unknown, depth = 0): string {
 
 function requestShape(postData: string | undefined): string {
   if (!postData) return 'request-body=unavailable';
-  const params = new URLSearchParams(postData);
-  const framed = params.get('f.req');
-  const candidate = framed ?? postData;
-  let parsed = parseFlowBody(candidate);
-  if (parsed === undefined) {
-    try {
-      parsed = JSON.parse(candidate) as unknown;
-    } catch {
-      return `request-bytes=${postData.length}; fields=${[...params.keys()].join(',') || '(none)'}; fReq=unparsed`;
-    }
-  }
-  const ids = rpcIds(parsed);
-  return `request-bytes=${postData.length}; fields=${[...params.keys()].join(',') || '(none)'}; rpcIds=${ids.join(',') || '(none)'}; fReq=${jsonShape(parsed)}`;
-}
-
-function rpcIds(value: unknown, out: string[] = [], depth = 0): string[] {
-  if (depth > 8 || out.length >= 8) return out;
-  if (Array.isArray(value)) {
-    const first = value[0];
-    if (typeof first === 'string' && /^[A-Za-z0-9_.-]{4,32}$/.test(first) && !/^(?:wrb\.fr|generic|batchexecute)$/i.test(first)) {
-      out.push(first);
-    }
-    for (const child of value) rpcIds(child, out, depth + 1);
-  } else if (typeof value === 'object' && value !== null) {
-    for (const child of Object.values(value)) rpcIds(child, out, depth + 1);
-  } else if (typeof value === 'string') {
-    const nested = parseFlowBody(value);
-    if (nested !== undefined) rpcIds(nested, out, depth + 1);
-  }
-  return [...new Set(out)];
+  // Request bodies can be large framed RPC payloads. The response parser already identifies
+  // Flow operations; diagnostics only need to confirm that a request was sent.
+  return `request-chars=${postData.length}`;
 }

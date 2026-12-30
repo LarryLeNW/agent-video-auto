@@ -5,6 +5,8 @@ import { AppError } from '../errors';
 export interface RemoteAsset {
   data?: Uint8Array;
   url?: string;
+  /** Temporary local file transferred directly to saveAssets to avoid buffering large downloads in memory. */
+  localPath?: string;
   /** Headers needed to download `url` (e.g. an API key). */
   headers?: Record<string, string>;
   ext: string;
@@ -16,10 +18,7 @@ export type SubmitResult =
 
 export type PollResult = { type: 'done'; assets: RemoteAsset[] } | { type: 'pending'; progress?: number };
 
-export type GenerateRequest = Omit<GenerateInput, 'providerId' | 'outputDir' | 'fileStem' | 'startFrameFromVideo'> & {
-  /** On a retried Flow job, first look for the matching video already rendered in its project. */
-  recoverExisting?: boolean;
-};
+export type GenerateRequest = Omit<GenerateInput, 'providerId' | 'outputDir' | 'fileStem' | 'startFrameFromVideo'>;
 
 export interface ProviderContext {
   /** Decrypted account secret; null when the provider needs no account. */

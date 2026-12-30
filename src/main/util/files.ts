@@ -1,4 +1,4 @@
-import { createWriteStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -31,22 +31,34 @@ export async function saveAssets(
   http: typeof fetch,
   signal: AbortSignal,
 ): Promise<string[]> {
-  await mkdir(dir, { recursive: true });
-  const saved: string[] = [];
-  for (const [i, asset] of assets.entries()) {
-    const file = join(dir, `${stem}${assets.length > 1 ? `_${i + 1}` : ''}.${asset.ext}`);
-    const tmp = `${file}.part`;
-    try {
-      if (asset.data) await writeFile(tmp, asset.data, { signal });
-      else if (asset.url) await download(asset.url, tmp, asset.headers, http, signal);
-      else continue;
-      await rename(tmp, file);
-    } finally {
-      await rm(tmp, { force: true });
+  try {
+    await mkdir(dir, { recursive: true });
+    const saved: string[] = [];
+    for (const [i, asset] of assets.entries()) {
+      signal.throwIfAborted();
+      const file = join(dir, `${stem}${assets.length > 1 ? `_${i + 1}` : ''}.${asset.ext}`);
+      const tmp = `${file}.part`;
+      try {
+        if (asset.localPath) {
+          try {
+            await rename(asset.localPath, tmp);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
+            await pipeline(createReadStream(asset.localPath), createWriteStream(tmp), { signal });
+          }
+        } else if (asset.data) await writeFile(tmp, asset.data, { signal });
+        else if (asset.url) await download(asset.url, tmp, asset.headers, http, signal);
+        else continue;
+        await rename(tmp, file);
+      } finally {
+        await rm(tmp, { force: true });
+      }
+      saved.push(file);
     }
-    saved.push(file);
+    return saved;
+  } finally {
+    await Promise.all(assets.map((asset) => asset.localPath ? rm(asset.localPath, { force: true }) : Promise.resolve()));
   }
-  return saved;
 }
 
 async function download(

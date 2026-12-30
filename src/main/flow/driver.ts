@@ -72,6 +72,7 @@ async function typeInto(cdp: Cdp, text: string): Promise<void> {
 }
 
 const squash = (s: string) => s.replace(/\s+/g, ' ').trim();
+const normalizePageText = (s: string) => s.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 export async function sleep(ms: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
@@ -292,15 +293,6 @@ const NOT_SUBMIT = String.raw`project|dự án|settings|cài đặt|upload|tải
 export async function runFlowJob(tab: FlowTab, req: GenerateRequest, hooks: FlowRunHooks): Promise<FlowMedia[]> {
   hooks.progress(0.1, 'Đang mở Flow');
   await openProject(tab, hooks, req);
-  if (req.recoverExisting) {
-    const recovery = await recoverExistingPageMedia(tab, req, hooks.signal);
-    if (recovery.media.length > 0) {
-      hooks.report('Flow found the video already rendered in this project');
-      hooks.progress(0.95, 'Retrieving existing Flow video');
-      return recovery.media;
-    }
-    throw new AppError('server', `Flow retry did not find a video matching this prompt; ${recovery.diagnostics}`);
-  }
   if (hooks.prepare) await hooks.prepare(tab, req, hooks.signal);
   hooks.progress(0.2, 'Đã chuẩn bị Flow');
 
@@ -330,84 +322,17 @@ export async function runFlowJob(tab: FlowTab, req: GenerateRequest, hooks: Flow
     () => new AppError('unknown', 'Không thấy nút Tạo trên Flow (nút bị khoá hoặc giao diện đã đổi)'),
   );
   const pageMediaBefore = await evaluate(tab.cdp, readPageMediaCandidates, req.media).catch(() => [] as PageMediaCandidate[]);
-  tab.watch.arm();
+  tab.watch.arm(pageMediaBefore.map((item) => item.key));
   try {
     hooks.report('Bấm tạo');
     hooks.progress(0.3, 'Đã gửi yêu cầu tạo');
     // Send a trusted input event after scrolling the control into the visible window viewport.
     await clickBox(tab.cdp, button);
     tab.reveal();
-    return await waitForResult(tab, req.media, hooks, new Set(pageMediaBefore.map((item) => item.key)));
+    return await waitForResult(tab, req.media, req.prompt, hooks, new Set(pageMediaBefore.map((item) => item.key)));
   } finally {
     tab.watch.disarm();
   }
-}
-
-/** After an interrupted/retried Flow job, reuse its matching rendered result before touching the prompt again. */
-async function recoverExistingPageMedia(
-  tab: FlowTab,
-  req: GenerateRequest,
-  signal: AbortSignal,
-): Promise<{ media: FlowMedia[]; diagnostics: string }> {
-  const normalize = (text: string) => text.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-  const expected = normalize(req.prompt);
-  if (!expected) return { media: [], diagnostics: 'empty prompt' };
-  const deadline = Date.now() + 8_000;
-  let lastCandidates: PageMediaCandidate[] = [];
-  while (Date.now() < deadline) {
-    signal.throwIfAborted();
-    const candidates = await evaluate(tab.cdp, readPageMediaCandidates, req.media).catch(() => [] as PageMediaCandidate[]);
-    lastCandidates = candidates;
-    const matching = candidates.find((candidate) => candidate.tag !== 'img' && candidate.context && normalize(candidate.context).includes(expected));
-    if (matching) {
-      const media = await evaluate(tab.cdp, materializePageMedia, matching, req.media).catch(() => null);
-      if (media?.kind === req.media && (media.data || media.url)) return { media: [media], diagnostics: 'matched rendered video' };
-    }
-    const preview = candidates.find((candidate) => candidate.tag === 'img' && candidate.context && normalize(candidate.context).includes(expected));
-    if (preview) {
-      tab.watch.arm();
-      try {
-        let opened = false;
-        const actionDeadline = Date.now() + 15_000;
-        while (Date.now() < actionDeadline) {
-          signal.throwIfAborted();
-          const fromNetwork = tab.watch.media().filter((item) => item.kind === req.media);
-          if (fromNetwork.length > 0) return { media: fromNetwork, diagnostics: 'captured Flow download request' };
-          const refreshed = await evaluate(tab.cdp, readPageMediaCandidates, req.media).catch(() => [] as PageMediaCandidate[]);
-          lastCandidates = refreshed;
-          const direct = refreshed.find((candidate) => candidate.tag !== 'img' && candidate.context && normalize(candidate.context).includes(expected));
-          if (direct) {
-            const media = await evaluate(tab.cdp, materializePageMedia, direct, req.media).catch(() => null);
-            if (media?.kind === req.media && (media.data || media.url)) return { media: [media], diagnostics: 'matched opened video' };
-          }
-          const action = await evaluate(tab.cdp, findPageVideoAction, req.prompt).catch(() => null);
-          if (action && (action.action === 'download' || !opened)) {
-            await clickBox(tab.cdp, action.box);
-            if (action.action === 'open') opened = true;
-          }
-          await sleep(500, signal);
-        }
-      } finally {
-        tab.watch.disarm();
-      }
-    }
-    await sleep(500, signal);
-  }
-  const details = lastCandidates.slice(0, 8).map((candidate) => {
-    let source = candidate.url;
-    try {
-      const url = new URL(candidate.url);
-      source = `${url.host}${url.pathname}`;
-    } catch {
-      source = candidate.url.slice(0, 80);
-    }
-    const context = candidate.context?.slice(0, 100).replace(/\s+/g, ' ') ?? '(no card text)';
-    return `${candidate.tag ?? '?'} ${source} context=${context}`;
-  });
-  return {
-    media: [],
-    diagnostics: `${lastCandidates.length} page media element(s): ${details.join(' | ') || '(none)'}`,
-  };
 }
 
 function asError(problem: FlowProblem): AppError {
@@ -415,35 +340,74 @@ function asError(problem: FlowProblem): AppError {
   return new AppError(problem.code === 'captcha' ? 'server' : problem.code, problem.message);
 }
 
-async function waitForResult(tab: FlowTab, media: MediaKind, hooks: FlowRunHooks, oldPageMedia: Set<string>): Promise<FlowMedia[]> {
+async function waitForResult(tab: FlowTab, media: MediaKind, prompt: string, hooks: FlowRunHooks, oldPageMedia: Set<string>): Promise<FlowMedia[]> {
   const started = Date.now();
   let deadline = started + RESULT_TIMEOUT[media];
   let allDoneAt = 0;
   let captchaShown = false;
   let approvedCreditConfirmation = false;
+  let creditConfirmationPending = false;
+  let previewNeedsDownload = false;
+  let previewOpened = false;
+  let previewDownloadClicked = false;
+  const previewDownloadBaseline = new Set<string>();
+  let lastPageReadAt = 0;
+  let pageSnapshot: PageState | null = null;
+  let lastQuotaCheckAt = 0;
+  let lastCandidateScanAt = 0;
+  let lastPreviewActionAt = 0;
+  let pageCandidates: PageMediaCandidate[] = [];
+  let generationLoadingSeen = false;
   const pageMediaSeen = new Set(oldPageMedia);
   const wanted = () => tab.watch.media().filter((m) => m.kind === media);
+  const mediaKeys = (item: FlowMedia) => [item.key, item.url?.split('?')[0]].filter((key): key is string => !!key);
+  const selectedNetworkMedia = (): FlowMedia[] => {
+    const items = wanted();
+    if (media !== 'video') return items;
+    if (tab.watch.operations().some((operation) => operation.state === 'pending')) generationLoadingSeen = true;
+    return items.filter((item) => item.owner !== undefined ||
+      (previewDownloadClicked && mediaKeys(item).some((key) => !previewDownloadBaseline.has(key))) ||
+      !generationLoadingSeen);
+  };
+  const normalizedPrompt = normalizePageText(prompt);
 
   for (;;) {
     await sleep(1_000, hooks.signal);
-    if (!approvedCreditConfirmation) {
+    const now = Date.now();
+    // A credit dialog appears immediately after Generate. Once the early window has passed,
+    // avoid traversing the full page on every video progress poll.
+    if (!approvedCreditConfirmation && (now - started < 10_000 || creditConfirmationPending)) {
       const confirmation = await evaluate(tab.cdp, findCreditConfirmation).catch(() => null);
       if (confirmation) {
+        creditConfirmationPending = true;
         await clickBox(tab.cdp, confirmation);
         await sleep(350, hooks.signal);
         const stillOpen = await evaluate(tab.cdp, findCreditConfirmation).catch(() => confirmation);
         if (!stillOpen) {
           approvedCreditConfirmation = true;
+          creditConfirmationPending = false;
           hooks.report(`Đã xác nhận Flow tạo ${media === 'video' ? 'video' : 'ảnh'} và tính credits`);
         }
+      } else if (creditConfirmationPending) {
+        approvedCreditConfirmation = true;
+        creditConfirmationPending = false;
+        hooks.report(`Đã xác nhận Flow tạo ${media === 'video' ? 'video' : 'ảnh'} và tính credits`);
       }
     }
-    const page = await evaluate(tab.cdp, readPage).catch(() => null);
+    if (!lastPageReadAt || now - lastPageReadAt >= 2_000) {
+      lastPageReadAt = now;
+      pageSnapshot = await evaluate(tab.cdp, readPage).catch(() => null);
+    }
+    const page = pageSnapshot;
     if (page?.signedOut) throw notSignedIn();
+    if (media === 'video' && page?.generationInProgress) generationLoadingSeen = true;
 
-    const quotaNotice = await evaluate(tab.cdp, readFlowQuotaNotice).catch(() => null);
-    const quotaProblem = quotaNotice ? classifyFlowMessage(quotaNotice) : null;
-    if (quotaProblem) throw asError(quotaProblem);
+    if (!lastQuotaCheckAt || now - lastQuotaCheckAt >= 3_000) {
+      lastQuotaCheckAt = now;
+      const quotaNotice = await evaluate(tab.cdp, readFlowQuotaNotice).catch(() => null);
+      const quotaProblem = quotaNotice ? classifyFlowMessage(quotaNotice) : null;
+      if (quotaProblem) throw asError(quotaProblem);
+    }
 
     if (page?.captcha) {
       if (!captchaShown) {
@@ -470,18 +434,45 @@ async function waitForResult(tab: FlowTab, media: MediaKind, hooks: FlowRunHooks
     }
 
     const ops = tab.watch.operations();
-    const pageCandidates = await evaluate(tab.cdp, readPageMediaCandidates, media).catch(() => [] as PageMediaCandidate[]);
+    if (!lastCandidateScanAt || now - lastCandidateScanAt >= 2_500) {
+      lastCandidateScanAt = now;
+      pageCandidates = await evaluate(tab.cdp, readPageMediaCandidates, media).catch(() => [] as PageMediaCandidate[]);
+    }
+    if (media === 'video' && pageCandidates.some((candidate) =>
+      !oldPageMedia.has(candidate.key) && candidate.context &&
+      normalizePageText(candidate.context).includes(normalizedPrompt) &&
+      /\b\d{1,3}\s*%|\b(?:generating|rendering|processing|loading)\b/i.test(candidate.context))) {
+      generationLoadingSeen = true;
+    }
     const pageResults: FlowMedia[] = [];
     for (const candidate of pageCandidates) {
       if (pageMediaSeen.has(candidate.key)) continue;
+      if (!candidate.context || !normalizePageText(candidate.context).includes(normalizedPrompt)) continue;
       pageMediaSeen.add(candidate.key);
+      if (media === 'video' && candidate.tag === 'img') {
+        previewNeedsDownload = true;
+        continue;
+      }
       const fetched = await evaluate(tab.cdp, materializePageMedia, candidate, media).catch(() => null);
       if (fetched?.kind === media && (fetched.data || fetched.url)) pageResults.push(fetched);
     }
-    const found = [...wanted(), ...pageResults];
+    if (previewNeedsDownload && !previewDownloadClicked && (!lastPreviewActionAt || now - lastPreviewActionAt >= 3_000)) {
+      lastPreviewActionAt = now;
+      const action = await evaluate(tab.cdp, findPageVideoAction, prompt).catch(() => null);
+      if (action && (action.action === 'download' || !previewOpened)) {
+        if (action.action === 'download') {
+          for (const item of wanted()) for (const key of mediaKeys(item)) previewDownloadBaseline.add(key);
+        }
+        await clickBox(tab.cdp, action.box);
+        if (action.action === 'open') previewOpened = true;
+        else previewDownloadClicked = true;
+      }
+    }
+    const networkResults = selectedNetworkMedia();
+    const found = [...networkResults, ...pageResults];
     if (pageResults.length > 0) {
       await tab.watch.settle();
-      const unique = [...new Map([...wanted(), ...pageResults].map((item) => [item.key, item])).values()];
+      const unique = [...new Map([...selectedNetworkMedia(), ...pageResults].map((item) => [item.key, item])).values()];
       hooks.progress(1, `Flow Ä‘Ã£ táº¡o ${unique.length} file`);
       hooks.report(`ÄÃ£ láº¥y ${unique.length} video/áº£nh tá»« káº¿t quáº£ hiá»ƒn thá»‹ trÃªn Flow`);
       return unique;
@@ -495,7 +486,7 @@ async function waitForResult(tab: FlowTab, media: MediaKind, hooks: FlowRunHooks
         hooks.progress(Math.max(estimated, observed), `Flow đang tạo ${media === 'video' ? 'video' : 'ảnh'} (${finished.length}/${ops.length} xong)`);
       } else {
         await tab.watch.settle();
-        const ready = wanted();
+        const ready = selectedNetworkMedia();
         if (ready.length > 0) {
           hooks.progress(1, `Flow đã tạo ${ready.length} file`);
           return ready;

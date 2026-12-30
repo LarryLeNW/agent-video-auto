@@ -162,6 +162,22 @@ describe('sequential flow', () => {
     expect(calls[0].prompt).toBe('vid 1 @A\n\nVoices: @A: deep calm voice');
   });
 
+  it('uploads the saved image for character handles found only in the prompt and avoids Flow chat mentions', async () => {
+    const { service, calls, ids, characters, flow } = flowSetup();
+    const character = characters.create({ handle: '@CONGCHUA', description: 'A princess' });
+    const imagePath = join(dir, 'characters', 'congchua.png');
+    await mkdir(dirname(imagePath), { recursive: true });
+    await writeFile(imagePath, 'character image');
+    characters.setImage(character.id, imagePath);
+    flow.update(ids[0], { videoPrompt: 'A wide garden scene with @congchua walking forward', characters: [] });
+
+    service.generateVideos(ids.slice(0, 1), videoOpts({ providerId: 'flow-video', sequential: false }));
+    await waitFor(() => calls.length === 1);
+
+    expect(calls[0].referenceImages).toEqual([imagePath]);
+    expect(calls[0].prompt).toBe('A wide garden scene with congchua walking forward');
+  });
+
   it('routes sequential video scenes by Action and keeps each route configuration', async () => {
     const { service, calls, ids, flow } = flowSetup();
     flow.update(ids[0], { action: 'Veo' });

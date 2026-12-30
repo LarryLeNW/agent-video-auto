@@ -1,6 +1,8 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { EventEmitter } from 'node:events';
+import type { DownloadItem, Session } from 'electron';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FLOW_ACCOUNT_PROVIDER, type Job } from '../src/shared/types';
 import { AccountPool } from '../src/main/accounts/pool';
@@ -14,6 +16,7 @@ import { JobEngine } from '../src/main/jobs/engine';
 import { JobStore } from '../src/main/jobs/store';
 import { createGenerateTask } from '../src/main/jobs/tasks/generate';
 import { prepareFlowPage } from '../src/main/flow/recipe';
+import { captureFlowDownload } from '../src/main/electron/flow-download';
 import { createFlowProvider, type FlowRunner } from '../src/main/providers/flow';
 import { ProviderRegistry } from '../src/main/providers/registry';
 import { plainSecretBox } from '../src/main/secrets';
@@ -146,7 +149,44 @@ describe('Flow responses', () => {
     await watch.settle();
 
     expect(watch.media()).toEqual([{ kind: 'video', url: videoUrl, key: 'https://rr.googlevideo.com/videoplayback', mime: 'video/mp4' }]);
+
+    watch.disarm();
+    watch.arm([videoUrl]);
+    respond('GET', videoUrl, 200, undefined, 'video/mp4');
+    await watch.settle();
+    expect(watch.media()).toEqual([]);
     watch.dispose();
+  });
+});
+
+describe('Flow browser downloads', () => {
+  it('captures a video file from Flow download events', async () => {
+    const sessionEvents = new EventEmitter();
+    const itemEvents = new EventEmitter();
+    const session = sessionEvents as unknown as Pick<Session, 'on' | 'removeListener'>;
+    const controller = new AbortController();
+    let savePath = '';
+    let state: 'progressing' | 'completed' | 'cancelled' | 'interrupted' = 'progressing';
+    const item = {
+      getInitiatorOrigin: () => 'https://flow.google.com',
+      getMimeType: () => 'video/mp4',
+      getFilename: () => 'generated-video.mp4',
+      setSavePath: (value: string) => { savePath = value; },
+      getState: () => state,
+      cancel: () => { state = 'cancelled'; },
+      once: itemEvents.once.bind(itemEvents),
+    } as unknown as DownloadItem;
+
+    const capture = captureFlowDownload(session, 'video', controller.signal);
+    sessionEvents.emit('will-download', {}, item, {}, null);
+    expect(savePath).toMatch(/flow-download-[\w-]+\.mp4$/);
+    const bytes = Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+    await writeFile(savePath, bytes);
+    state = 'completed';
+    itemEvents.emit('done', {}, 'completed');
+
+    await expect(capture.promise).resolves.toEqual({ localPath: savePath, ext: 'mp4' });
+    capture.dispose();
   });
 });
 
@@ -442,72 +482,83 @@ describe('Flow openProject navigation', () => {
     return { tab, loaded, clicks, setUrl: (next: string) => { url = next; } };
   }
 
-  it('retrieves a prior retry result that matches its prompt without submitting Generate again', async () => {
-    const { cdp } = fakeCdp();
+  it('ignores an already rendered video and waits for the current prompt result', async () => {
+    const { cdp, respond } = fakeCdp();
     const watch = new NetworkWatch(cdp);
-    const promptText = 'Scene 1 - 6s. A squirrel hops onto her palm in a sunlit garden.';
-    const prompt = { x: 300, y: 700, w: 500, h: 70, text: promptText, descriptor: 'TEXTAREA' };
-    const candidate = {
-      key: 'blob:https://flow.google.com/existing-video',
-      url: 'blob:https://flow.google.com/existing-video',
+    const promptText = 'Scene 1 - a squirrel hops onto her palm in a sunlit garden.';
+    const prompt = { x: 300, y: 700, w: 500, h: 70, text: `Create a video (16:9): ${promptText}`, descriptor: 'TEXTAREA' };
+    const generate = { x: 500, y: 700, w: 100, h: 40 };
+    const oldVideo = {
+      key: 'blob:https://flow.google.com/old-video',
+      url: 'blob:https://flow.google.com/old-video',
       mime: 'video/mp4',
-      context: `Earlier prompt: Create a video (6s, 16:9): ${promptText}`,
+      tag: 'video',
+      context: promptText,
     };
-    let prepared = false;
-    const { tab, clicks } = fakeFlowTab({
+    let generated = false;
+    const { tab } = fakeFlowTab({
       startUrl: 'https://flow.google.com/project/test-123',
       watch,
       onEvaluate: (expr) => {
-        if (expr.includes('function readPageMediaCandidates')) return [candidate];
-        if (expr.includes('function materializePageMedia')) return { kind: 'video', key: candidate.key, data: 'AAECAw==', mime: 'video/mp4' };
+        if (expr.includes('function readPageMediaCandidates')) return [oldVideo];
         if (expr.includes('function readPage')) return { href: 'https://flow.google.com/project/test-123', signedOut: false, prompt, captcha: false };
+        if (expr.includes('function scrollButtonIntoView')) return generate;
+        if (expr.includes('function findCreditConfirmation')) return null;
+        if (expr.includes('function readFlowQuotaNotice')) return null;
+        if (expr.includes('function selectPromptText')) return true;
         return null;
+      },
+      onClick: (x, y) => {
+        if (x === generate.x + generate.w / 2 && y === generate.y + generate.h / 2) {
+          generated = true;
+          respond('GET', 'https://rr.googlevideo.com/videoplayback?id=current-video', 200, undefined, 'video/mp4');
+        }
       },
     });
 
-    const videos = await runFlowJob(tab, {
-      media: 'video',
-      prompt: promptText,
-      aspectRatio: '16:9',
-      recoverExisting: true,
-    }, {
+    const videos = await runFlowJob(tab, { media: 'video', prompt: promptText, aspectRatio: '16:9' }, {
       signal: new AbortController().signal,
       report: () => {},
       progress: () => {},
       projectUrl: 'https://flow.google.com/project/test-123',
       saveProjectUrl: () => {},
-      prepare: async () => { prepared = true; },
     });
 
-    expect(videos).toEqual([{ kind: 'video', key: candidate.key, data: 'AAECAw==', mime: 'video/mp4' }]);
-    expect(prepared).toBe(false);
-    expect(clicks).toEqual([]);
+    expect(generated).toBe(true);
+    expect(videos.map((video) => video.url)).toEqual(['https://rr.googlevideo.com/videoplayback?id=current-video']);
     watch.dispose();
   }, 15_000);
 
-  it('clicks the matching Flow card Download control and captures its video request on retry', async () => {
+  it('clicks Download on the new matching Flow card and captures its video request', async () => {
     const { cdp, respond } = fakeCdp();
     const watch = new NetworkWatch(cdp);
     const promptText = 'Scene 1 - 6s. A squirrel hops onto her palm in a sunlit garden.';
-    const prompt = { x: 300, y: 700, w: 500, h: 70, text: promptText, descriptor: 'TEXTAREA' };
+    const prompt = { x: 300, y: 700, w: 500, h: 70, text: `Create a video (16:9): ${promptText}`, descriptor: 'TEXTAREA' };
     const download = { x: 600, y: 420, w: 48, h: 48 };
     const preview = {
       key: 'https://flow.google.com/asb/preview=s800-rw',
       url: 'https://flow.google.com/asb/preview=s800-rw',
       tag: 'img',
-      context: `Create a video: ${promptText}`,
+      context: `Create a video (16:9): ${promptText}`,
     };
+    const generate = { x: 500, y: 700, w: 100, h: 40 };
+    let generated = false;
     const { tab, clicks } = fakeFlowTab({
       startUrl: 'https://flow.google.com/project/test-123',
       watch,
       onEvaluate: (expr) => {
-        if (expr.includes('function readPageMediaCandidates')) return [preview];
-        if (expr.includes('function findPageVideoAction')) return { box: download, action: 'download' };
+        if (expr.includes('function readPageMediaCandidates')) return generated ? [preview] : [];
+        if (expr.includes('function findPageVideoAction')) return generated ? { box: download, action: 'download' } : null;
         if (expr.includes('function readPage')) return { href: 'https://flow.google.com/project/test-123', signedOut: false, prompt, captcha: false };
+        if (expr.includes('function scrollButtonIntoView')) return generate;
+        if (expr.includes('function findCreditConfirmation')) return null;
+        if (expr.includes('function readFlowQuotaNotice')) return null;
+        if (expr.includes('function selectPromptText')) return true;
         return null;
       },
       onClick: (x, y) => {
-        if (x === download.x + download.w / 2 && y === download.y + download.h / 2) {
+        if (x === generate.x + generate.w / 2 && y === generate.y + generate.h / 2) generated = true;
+        else if (x === download.x + download.w / 2 && y === download.y + download.h / 2) {
           respond('GET', 'https://rr.googlevideo.com/videoplayback?id=existing', 200, undefined, 'video/mp4');
         }
       },
@@ -517,7 +568,6 @@ describe('Flow openProject navigation', () => {
       media: 'video',
       prompt: promptText,
       aspectRatio: '16:9',
-      recoverExisting: true,
     }, {
       signal: new AbortController().signal,
       report: () => {},
@@ -532,7 +582,7 @@ describe('Flow openProject navigation', () => {
       key: 'https://rr.googlevideo.com/videoplayback',
       mime: 'video/mp4',
     }]);
-    expect(clicks).toEqual([{ x: download.x + download.w / 2, y: download.y + download.h / 2 }]);
+    expect(clicks.slice(1)).toEqual([{ x: download.x + download.w / 2, y: download.y + download.h / 2 }]);
     watch.dispose();
   }, 15_000);
 
@@ -590,7 +640,13 @@ describe('Flow openProject navigation', () => {
     const watch = new NetworkWatch(cdp);
     const prompt = { x: 300, y: 700, w: 500, h: 70, text: 'Create a video (16:9): a scene', descriptor: 'TEXTAREA' };
     const generate = { x: 500, y: 700, w: 100, h: 40 };
-    const candidate = { key: 'blob:https://flow.google.com/generated-1', url: 'blob:https://flow.google.com/generated-1', mime: 'video/mp4' };
+    const candidate = {
+      key: 'blob:https://flow.google.com/generated-1',
+      url: 'blob:https://flow.google.com/generated-1',
+      mime: 'video/mp4',
+      tag: 'video',
+      context: 'Create a video (16:9): a scene',
+    };
     let generated = false;
     const { tab } = fakeFlowTab({
       startUrl: 'https://flow.google.com/project/test-123',

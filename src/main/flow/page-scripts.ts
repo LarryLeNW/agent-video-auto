@@ -70,6 +70,8 @@ export interface PageState {
   prompt: (Box & { text: string; descriptor: string }) | null;
   /** A reCAPTCHA challenge is on screen (normally its frame is hidden off-screen). */
   captcha: boolean;
+  /** Flow still reports a generation or visible progress percentage in the result area. */
+  generationInProgress?: boolean;
 }
 
 export interface PageMediaCandidate {
@@ -104,6 +106,7 @@ export function readPageMediaCandidates(kind: MediaKind): PageMediaCandidate[] {
       for (let depth = 0; ancestor && depth < 12; depth++, ancestor = ancestor.parentElement ?? null) {
         const text = [ancestor.innerText ?? ancestor.textContent ?? '', ancestor.getAttribute('aria-label'), ancestor.getAttribute('title'), ancestor.getAttribute('alt')]
           .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+        if (text.length > 2500) break;
         if (text && !context.includes(text)) context.push(text.slice(0, 1200));
       }
       results.set(raw, { key: raw, url: raw, ...(mime && { mime }), ...(context.length > 0 && { context: context.join(' ') }), tag });
@@ -202,6 +205,7 @@ export function readPage(): PageState {
     (f) => /recaptcha\/(api2|enterprise)\/bframe/.test(f.src ?? '') && visible(f) && f.getBoundingClientRect().top >= 0,
   );
   const signedOut = location.hostname === 'accounts.google.com' || location.pathname.startsWith('/about');
+  const generationInProgress = /\b(?:generating|rendering|processing|queued)\b|\b\d{1,3}\s*%/i.test(document.body?.innerText ?? '');
   let prompt: PageState['prompt'] = null;
   if (field) {
     const r = field.getBoundingClientRect();
@@ -209,7 +213,7 @@ export function readPage(): PageState {
       .filter(Boolean).join('|');
     prompt = { x: r.left, y: r.top, w: r.width, h: r.height, text: field.value ?? field.innerText ?? '', descriptor };
   }
-  return { href: location.href, signedOut, prompt, captcha };
+  return { href: location.href, signedOut, prompt, captcha, generationInProgress };
 }
 
 /** Reads the quota notice Flow renders in the page so the queue can show its actual user-facing explanation. */

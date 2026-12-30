@@ -12,15 +12,14 @@ const STATUS: Record<AccountStatus, string> = {
 
 export function AccountsPage() {
   const { data: accounts = [] } = useData(() => invoke('accounts:list'), [], ['accounts']);
-  const flow = accounts.filter((a) => a.providerId === FLOW_ACCOUNT_PROVIDER);
-  const chatgpt = accounts.filter((a) => a.providerId === CHATGPT_ACCOUNT_PROVIDER);
-  const gemini = accounts.filter((a) => a.providerId === GEMINI_ACCOUNT_PROVIDER);
-  const keys = accounts.filter((a) => a.providerId !== FLOW_ACCOUNT_PROVIDER && a.providerId !== CHATGPT_ACCOUNT_PROVIDER && a.providerId !== GEMINI_ACCOUNT_PROVIDER);
+  const visibleAccounts = accounts.filter((a) => a.providerId !== GEMINI_ACCOUNT_PROVIDER);
+  const flow = visibleAccounts.filter((a) => a.providerId === FLOW_ACCOUNT_PROVIDER);
+  const chatgpt = visibleAccounts.filter((a) => a.providerId === CHATGPT_ACCOUNT_PROVIDER);
+  const keys = visibleAccounts.filter((a) => a.providerId !== FLOW_ACCOUNT_PROVIDER && a.providerId !== CHATGPT_ACCOUNT_PROVIDER);
   return (
     <div className="page scroll">
       <FlowAccounts accounts={flow} />
       <ChatGPTAccounts accounts={chatgpt} />
-      <GeminiAccounts accounts={gemini} />
       <KeyAccounts accounts={keys} />
     </div>
   );
@@ -38,90 +37,6 @@ function ToggleButton({ account }: { account: Account }) {
     >
       {account.status === 'active' ? 'Tắt' : account.status === 'disabled' ? 'Bật' : 'Kích hoạt lại'}
     </button>
-  );
-}
-
-// ---------- Gemini browser profiles ----------
-
-function GeminiAccounts({ accounts }: { accounts: Account[] }) {
-  const act = useAction();
-  const sel = useSelection(accounts.map((a) => a.id));
-  const [label, setLabel] = useState('');
-  const ids = accounts.map((a) => a.id).join();
-  const { data: statuses, reload } = useData(
-    () => Promise.all(accounts.map(async (a) => [a.id, await invoke('geminiAuth:status', a.id)] as const)).then((e) => new Map(e)),
-    [ids],
-    ['accounts'],
-  );
-  const add = () =>
-    act(async () => {
-      const account = await invoke('geminiAuth:add', label.trim() || `Gemini ${accounts.length + 1}`);
-      setLabel('');
-      await invoke('geminiAuth:open', account.id);
-    }, 'Đã mở cửa sổ Gemini: đăng nhập Google trong cửa sổ đó');
-
-  return (
-    <section className="panel">
-      <header>
-        <h2>Tài khoản Gemini</h2>
-        <span className="pill">{accounts.length}</span>
-        <span className="grow" />
-        <input placeholder="Tên gợi nhớ (vd: Gemini chính)" value={label} onChange={(e) => setLabel(e.target.value)} />
-        <button className="primary" onClick={add}>+ Thêm và đăng nhập</button>
-        <button onClick={reload}>Kiểm tra lại</button>
-        <button className="danger" disabled={!sel.selected.length} onClick={() => act(() => invoke('accounts:remove', sel.selected), 'Đã xoá tài khoản và cookie đăng nhập')}>
-          Xoá ({sel.selected.length})
-        </button>
-      </header>
-      <div className="table-wrap compact">
-        <table>
-          <thead>
-            <tr>
-              <th className="check"><input type="checkbox" checked={sel.allChecked} onChange={sel.toggleAll} /></th>
-              <th>Tên</th><th>Đăng nhập</th><th>Trạng thái</th><th>Luồng</th><th>Dùng lần cuối</th><th />
-            </tr>
-          </thead>
-          <tbody>
-            {accounts.map((account) => {
-              const status = statuses?.get(account.id);
-              return (
-                <tr key={account.id} className={sel.has(account.id) ? 'selected' : ''} onClick={() => sel.toggle(account.id)}>
-                  <td className="check"><input type="checkbox" checked={sel.has(account.id)} readOnly /></td>
-                  <td>{account.label}</td>
-                  <td>
-                    {!status ? <span className="dim">Đang kiểm tra...</span> : status.loggedIn ? <span className="badge done">Đã đăng nhập</span> :
-                      <span className={`badge ${status.error ? 'failed' : 'queued'}`} title={status.error ?? ''}>{status.error ? 'Không kiểm tra được' : 'Chưa đăng nhập'}</span>}
-                    {status?.windowOpen && <span className="dim small"> · cửa sổ đang mở</span>}
-                  </td>
-                  <td><span className={`badge acc-${account.status}`}>{STATUS[account.status]}</span></td>
-                  <td>{account.maxConcurrent}</td>
-                  <td className="dim">{fmtTime(account.lastUsedAt)}</td>
-                  <td className="actions">
-                    <button className="primary small" onClick={(event) => { event.stopPropagation(); void act(() => invoke('geminiAuth:open', account.id)); }}>
-                      {status?.loggedIn ? 'Mở Gemini' : 'Đăng nhập'}
-                    </button>{' '}
-                    <button
-                      className="small"
-                      title="Nạp cookie Google từ file cookie.json đã xuất từ trình duyệt"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void act(
-                          () => invoke('geminiAuth:importCookies', account.id),
-                          (result) => !result ? 'Chưa chọn file' : result.signedIn ? `Đã nạp ${result.imported} cookie, tài khoản đã đăng nhập` : `Đã nạp ${result.imported} cookie nhưng thiếu cookie đăng nhập`,
-                        ).then(() => reload());
-                      }}
-                    >Nhập cookie</button>{' '}
-                    {status?.loggedIn && <button className="small" onClick={(event) => { event.stopPropagation(); void act(() => invoke('geminiAuth:signOut', account.id), 'Đã đăng xuất và xoá cookie'); }}>Đăng xuất</button>}{' '}
-                    <ToggleButton account={account} />
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {accounts.length === 0 && <p className="empty-note">Chưa có tài khoản Gemini. Bấm “Thêm và đăng nhập”.</p>}
-      </div>
-    </section>
   );
 }
 

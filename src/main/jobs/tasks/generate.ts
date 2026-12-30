@@ -68,7 +68,6 @@ export function createGenerateTask(deps: GenerateTaskDeps): TaskHandler<'generat
             model,
             referenceImages: input.referenceImages,
             startFrameImage,
-            recoverExisting: job.attempts > 0 && provider.info.id === 'flow-video',
           },
           pctx,
         );
