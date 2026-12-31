@@ -9,6 +9,7 @@ import type { MediaKind } from '../../shared/types';
 interface PageNode {
   getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number };
   getAttribute(name: string): string | null;
+  contains?(node: PageNode): boolean;
   closest(selector: string): PageNode | null;
   querySelectorAll?(selector: string): Iterable<PageNode>;
   textContent: string | null;
@@ -38,6 +39,7 @@ declare const document: {
   querySelectorAll(selector: string): Iterable<PageNode>;
   createRange(): { selectNodeContents(node: PageNode): void };
   getSelection(): { removeAllRanges(): void; addRange(range: unknown): void } | null;
+  elementFromPoint(x: number, y: number): PageNode | null;
 };
 declare const location: { href: string; hostname: string; pathname: string };
 declare const innerHeight: number;
@@ -106,7 +108,10 @@ export function readPageMediaCandidates(kind: MediaKind): PageMediaCandidate[] {
       for (let depth = 0; ancestor && depth < 12; depth++, ancestor = ancestor.parentElement ?? null) {
         const text = [ancestor.innerText ?? ancestor.textContent ?? '', ancestor.getAttribute('aria-label'), ancestor.getAttribute('title'), ancestor.getAttribute('alt')]
           .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
-        if (text.length > 2500) break;
+        if (text.length > 2500) {
+          if (kind === 'video') context.push(text.slice(0, 1200));
+          break;
+        }
         if (text && !context.includes(text)) context.push(text.slice(0, 1200));
       }
       results.set(raw, { key: raw, url: raw, ...(mime && { mime }), ...(context.length > 0 && { context: context.join(' ') }), tag });
@@ -119,34 +124,45 @@ export function readPageMediaCandidates(kind: MediaKind): PageMediaCandidate[] {
 }
 
 /** Finds a matching Flow result card's Download control, or its preview if Flow has not exposed the control yet. */
-export function findPageVideoAction(prompt: string): { box: Box; action: 'download' | 'open' } | null {
+export function findPageVideoAction(prompt: string, candidateUrl?: string): { box: Box; action: 'download' | 'open' } | null {
   const normalize = (text: string) => text.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-  const needle = normalize(prompt);
-  if (!needle) return null;
+  const needle = normalize(prompt).slice(0, 100);
+  let preview: Box | null = null;
+  if (!needle && !candidateUrl) return null;
   const roots: PageRoot[] = [document as unknown as PageRoot];
   for (let index = 0; index < roots.length && index < 64; index++) {
     const root = roots[index];
     const media = [...root.querySelectorAll('video, source, img')];
     for (const el of media) {
+      const raw = el.currentSrc ?? el.src ?? el.getAttribute('src') ?? '';
+      let matchesCandidate = Boolean(candidateUrl && raw === candidateUrl);
+      if (!matchesCandidate && candidateUrl && raw) {
+        try {
+          matchesCandidate = new URL(raw, location.href).href === candidateUrl;
+        } catch {
+          matchesCandidate = false;
+        }
+      }
+      if (candidateUrl && !matchesCandidate) continue;
       let ancestor: PageNode | null = el;
       for (let depth = 0; ancestor && depth < 12; depth++, ancestor = ancestor.parentElement ?? null) {
         const text = normalize(ancestor.innerText ?? ancestor.textContent ?? '');
-        if (!text.includes(needle)) continue;
-        if (text.length > 2500 || [...(ancestor.querySelectorAll?.('video, source, img') ?? [])].length > 12) continue;
+        if ((!needle || !text.includes(needle)) && !matchesCandidate) continue;
+        if ([...(ancestor.querySelectorAll?.('video, img') ?? [])].length > 1) break;
         const controls = ancestor.querySelectorAll?.('button, [role="button"], a[href]') ?? [];
         for (const control of controls) {
           const label = [control.getAttribute('aria-label'), control.getAttribute('title'), control.textContent]
             .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
           if (!/\b(?:download|save|export|tải xuống|lưu)\b/i.test(label)) continue;
           const rect = control.getBoundingClientRect();
-          if (rect.width > 4 && rect.height > 4) {
+          if (rect.width > 4 && rect.height > 4 && !control.disabled && control.getAttribute('aria-disabled') !== 'true') {
             return { box: { x: rect.left, y: rect.top, w: rect.width, h: rect.height }, action: 'download' };
           }
         }
         if ((el.tagName ?? '').toLowerCase() === 'img') {
           const rect = el.getBoundingClientRect();
           if (rect.width > 32 && rect.height > 32) {
-            return { box: { x: rect.left, y: rect.top, w: rect.width, h: rect.height }, action: 'open' };
+            preview ??= { x: rect.left, y: rect.top, w: rect.width, h: rect.height };
           }
         }
       }
@@ -155,7 +171,7 @@ export function findPageVideoAction(prompt: string): { box: Box; action: 'downlo
       if (host.shadowRoot) roots.push(host.shadowRoot);
     }
   }
-  return null;
+  return preview ? { box: preview, action: 'open' } : null;
 }
 
 /** Copies a page-owned blob into a serializable result so Electron can save it without a browser blob URL. */
@@ -198,14 +214,18 @@ export function readPage(): PageState {
   const area = (el: PageNode) => el.getBoundingClientRect().width * el.getBoundingClientRect().height;
   const fields = [
     ...document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]'),
-  ].filter((el) => visible(el) && !el.closest('[aria-hidden="true"]'));
+  ].filter((el) => {
+    const label = [el.getAttribute('type'), el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.getAttribute('title')]
+      .filter(Boolean).join(' ');
+    return visible(el) && !el.closest('[aria-hidden="true"]') && !/search|asset|filter/i.test(label);
+  });
   fields.sort((a, b) => area(b) - area(a));
   const field = fields[0];
   const captcha = [...document.querySelectorAll('iframe')].some(
     (f) => /recaptcha\/(api2|enterprise)\/bframe/.test(f.src ?? '') && visible(f) && f.getBoundingClientRect().top >= 0,
   );
   const signedOut = location.hostname === 'accounts.google.com' || location.pathname.startsWith('/about');
-  const generationInProgress = /\b(?:generating|rendering|processing|queued)\b|\b\d{1,3}\s*%/i.test(document.body?.innerText ?? '');
+  const generationInProgress = /\b(?:generating|rendering|processing|queued|loading)\b/i.test(document.body?.innerText ?? '');
   let prompt: PageState['prompt'] = null;
   if (field) {
     const r = field.getBoundingClientRect();
@@ -297,30 +317,45 @@ export function focusPrompt(): boolean {
 }
 
 /** Selects the complete prompt contents before CDP inserts replacement text. */
-export function selectPromptText(): boolean {
+export function selectPromptText(target?: Box): Box | null {
   const fields = [...document.querySelectorAll('textarea, input, [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]')]
     .filter((el) => {
       const r = el.getBoundingClientRect();
       const style = getComputedStyle(el);
+      const label = [el.getAttribute('type'), el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.getAttribute('title')]
+        .filter(Boolean).join(' ');
       return r.width > 4 && r.height > 4 && style.visibility !== 'hidden' && style.display !== 'none' &&
-        r.bottom > 0 && r.top < innerHeight && !el.closest('[aria-hidden="true"]');
+        r.bottom > 0 && r.top < innerHeight && !el.closest('[aria-hidden="true"]') && !/search|asset|filter/i.test(label);
     });
-  fields.sort((a, b) => b.getBoundingClientRect().width * b.getBoundingClientRect().height - a.getBoundingClientRect().width * a.getBoundingClientRect().height);
+  fields.sort((a, b) => {
+    const ra = a.getBoundingClientRect();
+    const rb = b.getBoundingClientRect();
+    if (target) {
+      const distance = (r: typeof ra) => Math.hypot(r.left + r.width / 2 - target.x - target.w / 2, r.top + r.height / 2 - target.y - target.h / 2);
+      return distance(ra) - distance(rb);
+    }
+    return rb.width * rb.height - ra.width * ra.height;
+  });
   const field = fields[0];
-  if (!field) return false;
+  if (!field) return null;
   field.scrollIntoView({ block: 'center', inline: 'center' });
+  const rect = field.getBoundingClientRect();
+  const x = rect.left + Math.min(rect.width - 1, Math.max(1, rect.width * 0.5));
+  const y = rect.top + Math.min(rect.height - 1, Math.max(1, rect.height * 0.5));
+  const hit = document.elementFromPoint(x, y);
+  if (!hit || (hit !== field && !field.contains?.(hit))) return null;
   field.focus();
   if (field.setSelectionRange) {
     field.setSelectionRange(0, (field.value ?? '').length);
-    return true;
+  } else {
+    const range = document.createRange();
+    range.selectNodeContents(field);
+    const selection = document.getSelection();
+    if (!selection) return null;
+    selection.removeAllRanges();
+    selection.addRange(range);
   }
-  const range = document.createRange();
-  range.selectNodeContents(field);
-  const selection = document.getSelection();
-  if (!selection) return false;
-  selection.removeAllRanges();
-  selection.addRange(range);
-  return true;
+  return { x: rect.left, y: rect.top, w: rect.width, h: rect.height };
 }
 
 /**
@@ -357,6 +392,57 @@ export function findButton(want: string, avoid: string, near: { x: number; y: nu
     const dist = (c: Box) => Math.hypot(c.x + c.w / 2 - near.x, c.y + c.h / 2 - near.y);
     candidates.sort((a, b) => dist(a) - dist(b));
   }
+  const best = candidates[0];
+  return best ? { x: best.x, y: best.y, w: best.w, h: best.h } : null;
+}
+
+/** Finds the search input in Flow's asset picker, avoiding the prompt editor. */
+export function findAssetSearchBox(near: { x: number; y: number } | null): Box | null {
+  const candidates = [...document.querySelectorAll('input:not([type="file"]), [role="searchbox"]')]
+    .filter((el) => {
+      const r = el.getBoundingClientRect();
+      const label = [el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.getAttribute('title')]
+        .filter(Boolean).join(' ');
+      return r.width > 50 && r.height > 14 && getComputedStyle(el).visibility !== 'hidden' &&
+        getComputedStyle(el).display !== 'none' && !el.closest('[aria-hidden="true"]') &&
+        /search|asset|tìm|kiếm/i.test(label) && !/prompt/i.test(label) && r.bottom > 0 && r.top < innerHeight;
+    })
+    .map((el) => {
+      const r = el.getBoundingClientRect();
+      const label = [el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.getAttribute('title')]
+        .filter(Boolean).join(' ');
+      return { x: r.left, y: r.top, w: r.width, h: r.height, priority: /asset/i.test(label) ? 0 : 1 };
+    });
+  candidates.sort((a, b) => a.priority - b.priority || (near
+    ? Math.hypot(a.x + a.w / 2 - near.x, a.y + a.h / 2 - near.y) - Math.hypot(b.x + b.w / 2 - near.x, b.y + b.h / 2 - near.y)
+    : 0));
+  const best = candidates[0];
+  return best ? { x: best.x, y: best.y, w: best.w, h: best.h } : null;
+}
+
+/** Finds an asset card after the picker has filtered its contents by this name. */
+export function findAssetByLabel(label: string): Box | null {
+  const normalize = (text: string) => text.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const needle = normalize(label);
+  if (!needle) return null;
+  const candidates = [...document.querySelectorAll('button, [role="button"], [role="option"], [role="checkbox"], img, [aria-label], [title]')]
+    .filter((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width < 12 || r.height < 12 || getComputedStyle(el).visibility === 'hidden' ||
+          getComputedStyle(el).display === 'none' || el.closest('[aria-hidden="true"]') || r.bottom <= 0 || r.top >= innerHeight) return false;
+      const text = [el.textContent, el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('alt')]
+        .filter(Boolean).join(' ');
+      return normalize(text).includes(needle);
+    })
+    .map((el) => {
+      const target = el.closest('button, [role="button"], [role="option"], [role="checkbox"]') ?? el;
+      const r = target.getBoundingClientRect();
+      const text = [target.textContent, target.getAttribute('aria-label'), target.getAttribute('title'), target.getAttribute('alt')]
+        .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+      return { x: r.left, y: r.top, w: r.width, h: r.height, score: text.length };
+    })
+    .filter((c) => c.w > 12 && c.h > 12 && c.score < 220);
+  candidates.sort((a, b) => a.score - b.score);
   const best = candidates[0];
   return best ? { x: best.x, y: best.y, w: best.w, h: best.h } : null;
 }

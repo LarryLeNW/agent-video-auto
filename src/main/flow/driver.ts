@@ -20,6 +20,8 @@ export interface FlowRunHooks {
   signal: AbortSignal;
   report(message: string): void;
   progress(value: number, message?: string): void;
+  /** True after the browser starts the result download initiated from a Flow card. */
+  downloadStarted?(): boolean;
   /** Flow project the account's jobs go into; null = make one (then saveProjectUrl). */
   projectUrl: string | null;
   saveProjectUrl(url: string): void;
@@ -57,6 +59,13 @@ export async function clickBox(cdp: Cdp, box: Box): Promise<void> {
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
 }
 
+/** Clears a visible text input and types into it using browser input events. */
+export async function typeIntoBox(cdp: Cdp, box: Box, text: string): Promise<void> {
+  await clickBox(cdp, box);
+  await key(cdp, { key: 'a', code: 'KeyA', vk: 65, modifiers: 2, commands: ['selectAll'] });
+  await cdp.send('Input.insertText', { text });
+}
+
 async function key(cdp: Cdp, k: { key: string; code: string; vk: number; modifiers?: number; commands?: string[] }): Promise<void> {
   const base = { key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, modifiers: k.modifiers ?? 0 };
   await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...base, ...(k.commands && { commands: k.commands }) });
@@ -65,9 +74,15 @@ async function key(cdp: Cdp, k: { key: string; code: string; vk: number; modifie
 
 /** Clicks into the box, clears it and types the text the way a paste would (real input events, so the page's
  * own state updates). */
-async function typeInto(cdp: Cdp, text: string): Promise<void> {
-  const selected = await evaluate(cdp, selectPromptText);
-  if (!selected) throw pageChanged();
+async function typeInto(cdp: Cdp, text: string, target: Box, signal: AbortSignal): Promise<void> {
+  const box = await waitFor(
+    () => evaluate(cdp, selectPromptText, target),
+    10_000,
+    signal,
+    () => new AppError('unknown', 'Ô prompt Flow vẫn đang bị hộp ảnh hoặc lớp phủ che; chưa thể nhập prompt'),
+  );
+  await clickBox(cdp, box);
+  await key(cdp, { key: 'a', code: 'KeyA', vk: 65, modifiers: 2, commands: ['selectAll'] });
   await cdp.send('Input.insertText', { text });
 }
 
@@ -306,7 +321,7 @@ export async function runFlowJob(tab: FlowTab, req: GenerateRequest, hooks: Flow
       : req.media === 'video' && !/^\s*(?:create|generate|tạo)\s+(?:a\s+)?video\b/i.test(req.prompt)
         ? `Create a video${req.durationSec ? ` (${req.durationSec}s, ${req.aspectRatio})` : ` (${req.aspectRatio})`}: ${req.prompt}`
         : req.prompt;
-  await typeInto(tab.cdp, prompt);
+  await typeInto(tab.cdp, prompt, state.prompt, hooks.signal);
   await sleep(500, hooks.signal);
   const typed = await evaluate(tab.cdp, readPage);
   if (!typed.prompt || !squash(typed.prompt.text).startsWith(squash(prompt))) {
@@ -350,6 +365,7 @@ async function waitForResult(tab: FlowTab, media: MediaKind, prompt: string, hoo
   let previewNeedsDownload = false;
   let previewOpened = false;
   let previewDownloadClicked = false;
+  let previewCandidateUrl: string | undefined;
   const previewDownloadBaseline = new Set<string>();
   let lastPageReadAt = 0;
   let pageSnapshot: PageState | null = null;
@@ -357,19 +373,24 @@ async function waitForResult(tab: FlowTab, media: MediaKind, prompt: string, hoo
   let lastCandidateScanAt = 0;
   let lastPreviewActionAt = 0;
   let pageCandidates: PageMediaCandidate[] = [];
+  let generationQuietSince = 0;
   let generationLoadingSeen = false;
   const pageMediaSeen = new Set(oldPageMedia);
+  const pageCandidateFirstSeen = new Map<string, number>();
   const wanted = () => tab.watch.media().filter((m) => m.kind === media);
   const mediaKeys = (item: FlowMedia) => [item.key, item.url?.split('?')[0]].filter((key): key is string => !!key);
   const selectedNetworkMedia = (): FlowMedia[] => {
     const items = wanted();
     if (media !== 'video') return items;
-    if (tab.watch.operations().some((operation) => operation.state === 'pending')) generationLoadingSeen = true;
-    return items.filter((item) => item.owner !== undefined ||
-      (previewDownloadClicked && mediaKeys(item).some((key) => !previewDownloadBaseline.has(key))) ||
-      !generationLoadingSeen);
+    const ops = tab.watch.operations();
+    const linked = items.filter(item => item.owner && ops.some(op => op.name === item.owner && op.state === 'done'));
+    if (linked.length) return linked;
+    if (previewDownloadClicked) return items.filter(item => mediaKeys(item).every(key => !previewDownloadBaseline.has(key)));
+    if (items.length === 1 && !items[0].owner && ops.some(op => op.state === 'done') &&
+        ops.every(op => op.state !== 'pending')) return items;
+    return [];
   };
-  const normalizedPrompt = normalizePageText(prompt);
+  const normalizedPrompt = normalizePageText(prompt).slice(0, media === 'video' ? 100 : undefined);
 
   for (;;) {
     await sleep(1_000, hooks.signal);
@@ -434,6 +455,8 @@ async function waitForResult(tab: FlowTab, media: MediaKind, prompt: string, hoo
     }
 
     const ops = tab.watch.operations();
+    if (media === 'video' && ops.some(op => op.state === 'pending')) generationLoadingSeen = true;
+    if (hooks.downloadStarted?.() && now < deadline) continue;
     if (!lastCandidateScanAt || now - lastCandidateScanAt >= 2_500) {
       lastCandidateScanAt = now;
       pageCandidates = await evaluate(tab.cdp, readPageMediaCandidates, media).catch(() => [] as PageMediaCandidate[]);
@@ -444,21 +467,47 @@ async function waitForResult(tab: FlowTab, media: MediaKind, prompt: string, hoo
       /\b\d{1,3}\s*%|\b(?:generating|rendering|processing|loading)\b/i.test(candidate.context))) {
       generationLoadingSeen = true;
     }
+    const generationBusy = media === 'video' && (page?.generationInProgress || ops.some((operation) => operation.state === 'pending'));
+    if (media === 'video') {
+      if (generationBusy) generationQuietSince = 0;
+      else if (generationLoadingSeen && !generationQuietSince) generationQuietSince = now;
+    }
+    const generationSettled = media !== 'video' || (!generationBusy &&
+      (!generationLoadingSeen || (generationQuietSince > 0 && now - generationQuietSince >= 3_000)));
+    const completedTrackedGeneration = media === 'video' && ops.some(op => op.state === 'done') &&
+      ops.every((operation) => operation.state !== 'pending');
+    const newVideos = pageCandidates.filter(c => !oldPageMedia.has(c.key) && ['video', 'source', 'a'].includes(c.tag ?? ''));
     const pageResults: FlowMedia[] = [];
     for (const candidate of pageCandidates) {
       if (pageMediaSeen.has(candidate.key)) continue;
-      if (!candidate.context || !normalizePageText(candidate.context).includes(normalizedPrompt)) continue;
-      pageMediaSeen.add(candidate.key);
+      const promptMatches = !!candidate.context && normalizePageText(candidate.context).includes(normalizedPrompt);
+      const uniqueVideo = newVideos.length === 1 && newVideos[0] === candidate;
+      if (!promptMatches && !(uniqueVideo && (completedTrackedGeneration || generationLoadingSeen || previewOpened))) continue;
+      const downloadAction = media === 'video' && candidate.tag !== 'a'
+        ? await evaluate(tab.cdp, findPageVideoAction, prompt, candidate.url).catch(() => null)
+        : null;
+      const explicitDownloadReady = downloadAction?.action === 'download';
+      const firstSeen = pageCandidateFirstSeen.get(candidate.key) ?? now;
+      pageCandidateFirstSeen.set(candidate.key, firstSeen);
+      if (media === 'video' && !explicitDownloadReady && ((!generationSettled && !completedTrackedGeneration) || now - firstSeen < 2_500)) continue;
       if (media === 'video' && candidate.tag === 'img') {
         previewNeedsDownload = true;
+        previewCandidateUrl = candidate.url;
         continue;
       }
       const fetched = await evaluate(tab.cdp, materializePageMedia, candidate, media).catch(() => null);
-      if (fetched?.kind === media && (fetched.data || fetched.url)) pageResults.push(fetched);
+      if (fetched?.kind === media && (fetched.data || fetched.url)) {
+        pageMediaSeen.add(candidate.key);
+        pageResults.push(fetched);
+      } else if (explicitDownloadReady) {
+        previewNeedsDownload = true;
+        previewCandidateUrl = candidate.url;
+      }
     }
-    if (previewNeedsDownload && !previewDownloadClicked && (!lastPreviewActionAt || now - lastPreviewActionAt >= 3_000)) {
+    const downloadCanRetry = previewDownloadClicked && hooks.downloadStarted && !hooks.downloadStarted();
+    if (!pageResults.length && previewNeedsDownload && (!previewDownloadClicked || downloadCanRetry) && (!lastPreviewActionAt || now - lastPreviewActionAt >= 4_000)) {
       lastPreviewActionAt = now;
-      const action = await evaluate(tab.cdp, findPageVideoAction, prompt).catch(() => null);
+      const action = await evaluate(tab.cdp, findPageVideoAction, prompt, previewCandidateUrl).catch(() => null);
       if (action && (action.action === 'download' || !previewOpened)) {
         if (action.action === 'download') {
           for (const item of wanted()) for (const key of mediaKeys(item)) previewDownloadBaseline.add(key);
@@ -469,6 +518,7 @@ async function waitForResult(tab: FlowTab, media: MediaKind, prompt: string, hoo
       }
     }
     const networkResults = selectedNetworkMedia();
+    if (media === 'video' && networkResults.length) return networkResults;
     const found = [...networkResults, ...pageResults];
     if (pageResults.length > 0) {
       await tab.watch.settle();
@@ -487,7 +537,7 @@ async function waitForResult(tab: FlowTab, media: MediaKind, prompt: string, hoo
       } else {
         await tab.watch.settle();
         const ready = selectedNetworkMedia();
-        if (ready.length > 0) {
+        if (ready.length > 0 && generationSettled) {
           hooks.progress(1, `Flow đã tạo ${ready.length} file`);
           return ready;
         }
@@ -502,7 +552,7 @@ async function waitForResult(tab: FlowTab, media: MediaKind, prompt: string, hoo
       hooks.progress(1, `Flow đã có ${found.length} file`);
       await sleep(2_000, hooks.signal);
       await tab.watch.settle();
-      return wanted();
+      return selectedNetworkMedia();
     } else if (tab.watch.posts > 0) {
       hooks.report(`Flow đang tạo ${media === 'video' ? 'video' : 'ảnh'}`);
       const estimated = Math.min(0.99, 0.3 + 0.69 * (1 - Math.exp(-(Date.now() - started) / 45_000)));

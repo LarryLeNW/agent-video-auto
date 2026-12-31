@@ -161,8 +161,8 @@ export class FlowService {
   }
 
   private enqueueImage(item: FlowItem, opts: ImageOptions, remaining: number[], previousImage: string | null): Job {
-    const refs = this.characterImages(item.imagePrompt, item.characters, opts.providerId);
-    if (previousImage) refs.push(previousImage);
+    const refs = this.characterReferences(item.imagePrompt, item.characters, opts.providerId);
+    if (previousImage) refs.push({ path: previousImage, label: 'previous image' });
     const job = this.engine.enqueue({
       spec: {
         kind: 'generate',
@@ -170,7 +170,8 @@ export class FlowService {
           ...this.baseInput(item, opts, 'images'),
           media: 'image',
           prompt: this.promptForProvider(item.imagePrompt, opts.providerId),
-          referenceImages: refs,
+          referenceImages: refs.map((reference) => reference.path),
+          referenceImageLabels: refs.map((reference) => reference.label),
         },
       },
       target: { type: 'flow-image', id: item.id, ...(remaining.length > 0 && { chain: { remaining, opts } }) },
@@ -183,6 +184,7 @@ export class FlowService {
     const route = opts.actionRoutes?.[item.action.trim().toLowerCase()];
     const providerId = route?.providerId ?? opts.providerId;
     const sourcePrompt = opts.withVoices ? this.withVoices(item) : item.videoPrompt;
+    const references = this.characterReferences(item.videoPrompt, item.characters, providerId);
     const job = this.engine.enqueue({
       spec: {
         kind: 'generate',
@@ -196,7 +198,8 @@ export class FlowService {
           media: 'video',
           prompt: this.promptForProvider(sourcePrompt, providerId),
           durationSec: item.durationSec,
-          referenceImages: this.characterImages(item.videoPrompt, item.characters, providerId),
+          referenceImages: references.map((reference) => reference.path),
+          referenceImageLabels: references.map((reference) => reference.label),
           ...(!previousVideo && opts.imageToVideo && item.imagePath && { startFrameImage: item.imagePath }),
           ...(previousVideo && { startFrameFromVideo: previousVideo }),
         },
@@ -266,7 +269,7 @@ export class FlowService {
     };
   }
 
-  private characterImages(prompt: string, explicitHandles: string[], providerId: string): string[] {
+  private characterReferences(prompt: string, explicitHandles: string[], providerId: string): { path: string; label: string }[] {
     const handles = this.handlesIn(prompt, explicitHandles);
     const byHandle = new Map(this.characters.getByHandles(handles).map((character) => [character.handle, character]));
     const missing = providerId === 'flow-image' || providerId === 'flow-video'
@@ -275,9 +278,13 @@ export class FlowService {
     if (missing.length > 0) {
       throw new Error(`Chưa có file ảnh cho nhân vật ${missing.join(', ')}. Hãy tạo hoặc nhập ảnh trong trang Nhân vật.`);
     }
-    return [...new Set(handles
-      .map((handle) => byHandle.get(handle)?.imagePath)
-      .filter((path): path is string => !!path))];
+    const seen = new Set<string>();
+    return handles.flatMap((handle) => {
+      const path = byHandle.get(handle)?.imagePath;
+      if (!path || seen.has(path)) return [];
+      seen.add(path);
+      return [{ path, label: parse(path).name }];
+    });
   }
 
   private handlesIn(prompt: string, explicitHandles: string[]): string[] {

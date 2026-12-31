@@ -40,7 +40,10 @@ export class FlowAutomation implements FlowRunner {
       ctx.signal.throwIfAborted();
       const controller = new AbortController();
       const abort = () => controller.abort(ctx.signal.reason);
-      const capture = captureFlowDownload(session, req.media, controller.signal);
+      let downloadStarted = false;
+      const capture = captureFlowDownload(session, req.media, controller.signal, () => {
+        downloadStarted = true;
+      });
       ctx.signal.addEventListener('abort', abort, { once: true });
       let keepCapturedFile = false;
       try {
@@ -49,6 +52,7 @@ export class FlowAutomation implements FlowRunner {
             signal: controller.signal,
             report: ctx.report,
             progress: ctx.progress,
+            downloadStarted: () => downloadStarted,
             projectUrl: this.deps.store.get(projectKey) ?? null,
             saveProjectUrl: (url) => this.deps.store.set(projectKey, url),
             prepare: this.deps.prepare,

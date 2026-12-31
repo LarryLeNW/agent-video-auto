@@ -14,7 +14,12 @@ export interface FlowDownloadCapture {
 }
 
 /** Captures Flow's browser download path, which can carry the video without exposing a media URL in its RPC. */
-export function captureFlowDownload(session: Pick<Session, 'on' | 'removeListener'>, kind: MediaKind, signal: AbortSignal): FlowDownloadCapture {
+export function captureFlowDownload(
+  session: Pick<Session, 'on' | 'removeListener'>,
+  kind: MediaKind,
+  signal: AbortSignal,
+  onStarted?: () => void,
+): FlowDownloadCapture {
   let resolveCapture!: (asset: RemoteAsset) => void;
   let rejectCapture!: (error: unknown) => void;
   let settled = false;
@@ -43,6 +48,7 @@ export function captureFlowDownload(session: Pick<Session, 'on' | 'removeListene
 
     activeItem = item;
     removeListener();
+    onStarted?.();
     const mime = item.getMimeType();
     const ext = preferredExtension(item.getFilename(), mime, kind);
     filePath = join(tmpdir(), `flow-download-${randomUUID()}.${ext}`);

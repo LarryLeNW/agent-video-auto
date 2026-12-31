@@ -1,4 +1,6 @@
 node_modules/
 out/
 dist/
+/dist-flow-character-upload/
+/video-feat.mp4
 *.log

@@ -1,8 +1,9 @@
+import { basename } from 'node:path';
 import { AppError } from '../errors';
 import type { GenerateRequest } from '../providers/types';
-import { clickBox, evaluate, sleep, type FlowTab } from './driver';
-import { clickButtonByLabel, findButton } from './page-scripts';
-import { findMenuOption, findMenuTrigger, findTextChoice, findVisibleChoice, readFileInputs, readNearbyControls, readPage, readPageSummary } from './page-scripts';
+import { clickBox, evaluate, sleep, type FlowTab, typeIntoBox } from './driver';
+import { clickButtonByLabel, findAssetByLabel, findAssetSearchBox, findButton } from './page-scripts';
+import { findMenuOption, findMenuTrigger, findTextChoice, findVisibleChoice, readFileInputs, readNearbyControls, readPage, readPageSummary, selectPromptText } from './page-scripts';
 
 const CONTROL_AVOID = String.raw`generate|submit|send|upload|add|project|scene|cancel|close|menu|editor|learn|help|welcome|what.s new`;
 const MODE_TRIGGER = String.raw`model|veo|nano banana|imagen|generation type|generation mode|video.?camera|videocam|movie|play_arrow|^\s*(?:image|video)\b`;
@@ -143,7 +144,7 @@ export async function prepareFlowPage(tab: FlowTab, req: GenerateRequest, signal
     near = await promptAnchor(tab);
     if (ingredients.length > 0) {
       await chooseOption(tab, String.raw`^\s*ingredients?\b`, VIDEO_SUBMODE_TRIGGER, near, 'video ingredients', signal, true);
-      await uploadImages(tab, ingredients, 'ingredients', near, signal);
+      await uploadImages(tab, ingredients, 'ingredients', near, signal, req.referenceImageLabels);
     }
     if (req.startFrameImage) {
       near = await promptAnchor(tab);
@@ -151,7 +152,7 @@ export async function prepareFlowPage(tab: FlowTab, req: GenerateRequest, signal
       await uploadImages(tab, [req.startFrameImage], 'start frame', near, signal);
     }
   } else if (ingredients.length > 0) {
-    await uploadImages(tab, ingredients, 'ingredients', near, signal);
+    await uploadImages(tab, ingredients, 'ingredients', near, signal, req.referenceImageLabels);
   }
 }
 
@@ -247,8 +248,11 @@ async function uploadImages(
   purpose: 'ingredients' | 'start frame',
   near: { x: number; y: number },
   signal: AbortSignal,
+  referenceLabels: string[] = [],
 ): Promise<void> {
   signal.throwIfAborted();
+  const labels = paths.map((path, index) => referenceLabels[index]?.trim() || basename(path).replace(/\.[^.]+$/, ''));
+  let uploadPaths = paths;
   let inputs = await evaluate(tab.cdp, readFileInputs);
   const chooserState: { current: { backendNodeId?: number; mode?: string } | null } = { current: null };
   let intercepting = false;
@@ -275,23 +279,16 @@ async function uploadImages(
     }).catch(() => null);
     return nodes?.nodeIds?.[0] ?? null;
   };
-  const waitForPicker = async (timeoutMs: number): Promise<'chooser' | 'dom' | 'pierced'> => {
+  const waitForPicker = async (timeoutMs: number): Promise<'chooser' | 'dom'> => {
     let clickedModalUpload = false;
-    let lastPiercedCheckAt = 0;
-    let piercedInputFound = false;
+    let clickedAt = Date.now();
     return waitFor(
       async () => {
         if (chooserState.current?.backendNodeId) return 'chooser';
         const found = await evaluate(tab.cdp, readFileInputs);
-        if (found.length > 0) {
-          inputs = found;
-          return 'dom';
-        }
-        if (!lastPiercedCheckAt || Date.now() - lastPiercedCheckAt >= 1_200) {
-          lastPiercedCheckAt = Date.now();
-          piercedInputFound = (await findPiercedFileInput()) !== null;
-        }
-        if (piercedInputFound) return 'pierced';
+        inputs = found;
+        // Allow the chooser event for the clicked control to arrive before using hidden inputs.
+        if (Date.now() - clickedAt < 750) return null;
         if (!clickedModalUpload) {
           const modalBtn = await evaluate(
             tab.cdp,
@@ -301,9 +298,11 @@ async function uploadImages(
           if (modalBtn) {
             clickedModalUpload = true;
             await clickBox(tab.cdp, modalBtn);
+            clickedAt = Date.now();
+            return null;
           }
         }
-        return null;
+        return found.some(acceptsImage) ? 'dom' : null;
       },
       timeoutMs,
       signal,
@@ -318,12 +317,28 @@ async function uploadImages(
     });
   };
   const commitToPrompt = async () => {
-    const addToPrompt = await waitFor(
-      () => evaluate(tab.cdp, findButton, String.raw`add to prompt`, '', null),
+    const visibleAddToPrompt = await evaluate(tab.cdp, findButton, String.raw`add to prompt`, '', null);
+    if (!visibleAddToPrompt) {
+      const page = await evaluate(tab.cdp, readPage);
+      if (page.prompt && await evaluate(tab.cdp, selectPromptText, page.prompt).catch(() => null)) return;
+    }
+    let promptAlreadyReady = false;
+    const addToPrompt = visibleAddToPrompt ?? await waitFor(
+      async () => {
+        const button = await evaluate(tab.cdp, findButton, String.raw`add to prompt`, '', null);
+        if (button) return button;
+        const page = await evaluate(tab.cdp, readPage);
+        if (!page.prompt) return null;
+        const promptBox = await evaluate(tab.cdp, selectPromptText, page.prompt).catch(() => null);
+        if (!promptBox) return null;
+        promptAlreadyReady = true;
+        return promptBox;
+      },
       8_000,
       signal,
       () => new AppError('unknown', 'Flow không hiển thị nút thêm ảnh đã upload vào prompt'),
     );
+    if (promptAlreadyReady) return;
     await clickBox(tab.cdp, addToPrompt);
     await sleep(350, signal);
     const state = await waitFor(
@@ -347,25 +362,26 @@ async function uploadImages(
   };
 
   try {
-    let source: 'chooser' | 'dom' | 'pierced' | null = inputs.length > 0 ? 'dom' : null;
     if (purpose === 'start frame') {
       await enableIntercept();
       const addFrame = await evaluate(tab.cdp, findMenuTrigger, String.raw`add\s*start\s*frame|start\s*frame|first\s*frame`, CONTROL_AVOID.replace('|add', ''), near);
       const direct = addFrame ?? (await evaluate(tab.cdp, findMenuOption, String.raw`add\s*start\s*frame|start\s*frame|first\s*frame`));
       if (!direct) throw new AppError('unknown', 'Không tìm thấy ô thêm khung hình đầu trên Flow');
       await clickBox(tab.cdp, direct);
-      source = await waitForPicker(6_000);
-    } else if (!source) {
+      await waitForPicker(6_000);
+    } else {
       await enableIntercept();
       const pickerOpenAtStart = await evaluate(tab.cdp, findButton, String.raw`add to prompt|upload media`, '', null);
       const add = await evaluate(tab.cdp, findButton, String.raw`add ingredients to the prompt box|add`, String.raw`generate|submit|send|project|scene|collection|new chat|create tool`, near);
       if (!add && !pickerOpenAtStart) throw new AppError('unknown', 'Flow did not show the Add ingredients control');
       if (!pickerOpenAtStart && add) {
+        const inputsBeforeAdd = JSON.stringify(inputs);
         await clickBox(tab.cdp, add);
         await sleep(300, signal);
         const pickerOpen = await evaluate(tab.cdp, findButton, String.raw`add to prompt|upload media`, '', null);
-        if (!chooserState.current?.backendNodeId && (await evaluate(tab.cdp, readFileInputs)).length === 0 &&
-            (await findPiercedFileInput()) === null && !pickerOpen) {
+        const inputsAfterAdd = await evaluate(tab.cdp, readFileInputs);
+        const inputListChanged = JSON.stringify(inputsAfterAdd) !== inputsBeforeAdd;
+        if (!chooserState.current?.backendNodeId && !inputListChanged && (await findPiercedFileInput()) === null && !pickerOpen) {
           // In Flow current composer the first click expands the prompt card; the second opens Add ingredients.
           const expandedNear = await promptAnchor(tab);
           const expandedAdd = await evaluate(tab.cdp, findButton, String.raw`add ingredients to the prompt box|add`,
@@ -376,18 +392,21 @@ async function uploadImages(
           }
         }
       }
-      if (chooserState.current?.backendNodeId) source = 'chooser';
-      else if ((await evaluate(tab.cdp, readFileInputs)).length > 0) {
-        inputs = await evaluate(tab.cdp, readFileInputs);
-        source = 'dom';
-      } else {
+      if (purpose === 'ingredients') {
+        const selectedAssets = await selectExistingAssets(tab, labels, near, signal);
+        uploadPaths = paths.filter((_, index) => !selectedAssets.has(index));
+        if (uploadPaths.length === 0) {
+          await commitToPrompt();
+          return;
+        }
+      }
+      if (!chooserState.current?.backendNodeId) {
         const addCenter = add ? { x: add.x + add.w / 2, y: add.y + add.h / 2 } : (near ?? { x: 0, y: 0 });
         const addBox = add ?? { x: -10_000, y: -10_000, w: 0, h: 0 };
         const upload = await waitFor(
           async () => {
-            const specific = String.raw`upload media|upload image|upload file`;
-            const generic = specific;
-            const direct = await evaluate(tab.cdp, findButton, specific, '', null);
+            const specific = String.raw`upload\s*(?:media|image|file)|tải\s*(?:nội dung nghe nhìn|ảnh|tệp|phương tiện)\s*lên`;
+            const direct = await evaluate(tab.cdp, findButton, specific, '', near);
             const visible = await evaluate(tab.cdp, findVisibleChoice, specific, addCenter, addBox);
             const text = await evaluate(tab.cdp, findTextChoice, specific, addCenter, addBox);
             const nearComposer = (box: { x: number; y: number; w: number; h: number } | null) =>
@@ -395,8 +414,7 @@ async function uploadImages(
             const found = direct ??
               (await evaluate(tab.cdp, findMenuOption, specific)) ??
               (nearComposer(visible) ? visible : null) ??
-              (nearComposer(text) ? text : null) ??
-              (await evaluate(tab.cdp, findMenuOption, generic));
+              (nearComposer(text) ? text : null);
             return found;
           },
           5_000,
@@ -407,12 +425,14 @@ async function uploadImages(
           },
         );
         await clickBox(tab.cdp, upload);
-        source = await waitForPicker(6_000);
+        await waitForPicker(6_000);
       }
     }
 
-    if (source === 'chooser' && chooserState.current?.backendNodeId) {
-      const files = chooserState.current.mode === 'selectMultiple' ? paths : paths.slice(0, 1);
+    if (chooserState.current?.backendNodeId) {
+      // Reference ingredients are a batch even when Flow's hidden chooser reports selectSingle.
+      // CDP can assign the whole file list; slicing here silently dropped every character after the first.
+      const files = purpose === 'ingredients' || chooserState.current.mode === 'selectMultiple' ? uploadPaths : uploadPaths.slice(0, 1);
       try {
         await tab.cdp.send('DOM.setFileInputFiles', { backendNodeId: chooserState.current.backendNodeId, files });
       } catch (err) {
@@ -431,8 +451,14 @@ async function uploadImages(
     if (nodes.nodeIds.length === 0) throw new AppError('unknown', 'Không tìm thấy ô chọn file ảnh trong Flow');
     const index = chooseFileInput(inputs, purpose);
     const input = inputs.find((candidate) => candidate.index === index);
-    const nodeId = nodes.nodeIds[index] ?? nodes.nodeIds[nodes.nodeIds.length - 1];
-    const batches = input?.multiple ? [paths] : paths.map((path) => [path]);
+    const nodeId = nodes.nodeIds[index];
+    if (nodeId === undefined) {
+      throw new AppError(
+        'unknown',
+        `Flow có ${inputs.length} ô file trong trang nhưng ${nodes.nodeIds.length} node CDP; không thể chọn đúng ô upload ${purpose}`,
+      );
+    }
+    const batches = input?.multiple ? [uploadPaths] : uploadPaths.map((path) => [path]);
     for (const batch of batches) {
       signal.throwIfAborted();
       try {
@@ -450,12 +476,70 @@ async function uploadImages(
   }
 }
 
+async function selectExistingAssets(
+  tab: FlowTab,
+  labels: string[],
+  near: { x: number; y: number },
+  signal: AbortSignal,
+): Promise<Set<number>> {
+  const selected = new Set<number>();
+  const assetsTab = await evaluate(tab.cdp, findButton, String.raw`^\s*assets?\s*$|asset\s*library`, '', near);
+  if (assetsTab) {
+    await clickBox(tab.cdp, assetsTab);
+    await sleep(300, signal);
+  }
+
+  for (const [index, label] of labels.entries()) {
+    signal.throwIfAborted();
+    const search = await evaluate(tab.cdp, findAssetSearchBox, near).catch(() => null);
+    if (!search) break;
+    await typeIntoBox(tab.cdp, search, label);
+    await sleep(450, signal);
+    const asset = await evaluate(tab.cdp, findAssetByLabel, label).catch(() => null);
+    if (asset) {
+      await clickBox(tab.cdp, asset);
+      selected.add(index);
+      await sleep(250, signal);
+    }
+  }
+  return selected;
+}
+
+function acceptsImage({ accept }: { accept: string }): boolean {
+  return !accept.trim() || accept.split(',').some(value =>
+    /^(?:image\/.+|\*|\*\/\*|\.(?:jpe?g|png|webp|avif|gif|heic|heif|bmp))$/i.test(value.trim()));
+}
+
 function chooseFileInput(inputs: Awaited<ReturnType<typeof readFileInputs>>, purpose: 'ingredients' | 'start frame'): number {
-  const wanted = purpose === 'start frame' ? /start\s*frame|first\s*frame/i : /upload|image|media|ingredient/i;
-  const match = inputs.find((input) => wanted.test(input.context) && (!input.accept || /image|\*/i.test(input.accept)));
-  if (match) return match.index;
-  if (purpose === 'start frame') return Math.max(0, inputs.length - 1);
-  const image = inputs.find((input) => !input.accept || /image|\*/i.test(input.accept));
-  if (image) return image.index;
-  return Math.max(0, inputs.length - 1);
+  const imageInputs = inputs.filter(acceptsImage);
+  if (imageInputs.length === 0) throw new AppError('unknown', `Flow không có ô upload ảnh cho ${purpose}`);
+
+  const exactPattern = purpose === 'start frame' ? /start\s*frame|first\s*frame/i : /ingredient|reference/i;
+  const exactMatches = imageInputs.filter((input) => exactPattern.test(input.context));
+  if (exactMatches.length === 1) return exactMatches[0].index;
+
+  // Flow commonly keeps separate hidden pickers for multi-image ingredients and one start frame.
+  // Use the picker's multiplicity before considering DOM order, which can change between composer modes.
+  const wantsMultiple = purpose === 'ingredients';
+  if (exactMatches.length > 1) {
+    const exactMultiplicityMatches = exactMatches.filter((input) => input.multiple === wantsMultiple);
+    if (exactMultiplicityMatches.length === 1) return exactMultiplicityMatches[0].index;
+    throw new AppError(
+      'unknown',
+      `Flow có nhiều ô upload ${purpose} giống nhau (${exactMatches.length} ô); bỏ qua để tránh gắn nhầm file`,
+    );
+  }
+  const multiplicityMatches = imageInputs.filter((input) => input.multiple === wantsMultiple);
+  if (multiplicityMatches.length === 1) return multiplicityMatches[0].index;
+  if (imageInputs.length === 1) return imageInputs[0].index;
+  if (multiplicityMatches.length > 1) {
+    throw new AppError(
+      'unknown',
+      `Flow có nhiều ô upload ${purpose} giống nhau (${multiplicityMatches.length} ô); bỏ qua để tránh gắn nhầm file`,
+    );
+  }
+  throw new AppError(
+    'unknown',
+    `Flow có nhiều ô upload ảnh nhưng không xác định được ô cho ${purpose}; bỏ qua để tránh gắn nhầm file`,
+  );
 }

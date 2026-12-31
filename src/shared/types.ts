@@ -20,6 +20,8 @@ export interface GenerateInput {
   model?: string;
   /** Local image paths used as visual ingredients/references. */
   referenceImages?: string[];
+  /** Optional names aligned with referenceImages, used by Flow to find existing assets before uploading. */
+  referenceImageLabels?: string[];
   /** Local image used as the first frame for image-to-video or a sequential continuation. */
   startFrameImage?: string;
   /** Continue from an earlier clip: its last frame becomes the start frame (sequential video). */
